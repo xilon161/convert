@@ -1,0 +1,8 @@
+# Qt Creator
+.qcreator/
+*.user
+*.autosave
+
+# Сборка
+build/
+build-*/
