@@ -7,6 +7,8 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <QImageReader>
+#include <QDebug>
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -17,7 +19,7 @@ MainWindow::MainWindow(QWidget *parent)
     auto* open_button = new QPushButton("Открыть", this);
     auto* save_button = new QPushButton("Сохранить как", this);
     format_ = new QComboBox(this);
-    format_->addItems({"PPM", "BMP", "JPEG"});
+    format_->addItems({"PPM", "BMP", "JPEG", "WEBP", "TIFF", "GIF", "PNG"});
     preview_ = new QLabel("Превью", this);
     preview_->setAlignment(Qt::AlignCenter);
     preview_->setMinimumSize(400, 300);
@@ -29,16 +31,17 @@ MainWindow::MainWindow(QWidget *parent)
 
     setCentralWidget(central);
 
+    qDebug() << "Support read formats:" << QImageReader::supportedImageFormats();
+
     connect(open_button, &QPushButton::clicked, this, &MainWindow::OnOpenClicked);
     connect(save_button, &QPushButton::clicked, this, &MainWindow::OnSaveClicked);
 }
 
 MainWindow::~MainWindow() {}
-
 void MainWindow::OnOpenClicked()
 {
     QString path = QFileDialog::getOpenFileName(this, "Открыть изображение", "",
-                                                "Изображение (*.ppm *.bmp *.jpg *jpeg)");
+                                                "Изображение (*.ppm *.bmp *.jpg *.jpeg *.jfif *.gif *.png *.ico *.cur *.svg)");
     if (path.isEmpty()) {
         return;
     }
@@ -61,13 +64,24 @@ void MainWindow::OnSaveClicked()
     }
 
     QString format = format_->currentText();
+    QString extension = format.toLower();
+
+    if (extension == "jfif") {
+        extension = "jpg";
+    }
     QString filter = format + " (*." + format.toLower() + ")";
     QString path = QFileDialog::getSaveFileName(this, "Сохранить как", "", filter);
     if (path.isEmpty()) {
         return;
     }
 
-    bool ok = current_image_.save(path);
+    bool ok = false;
+
+    if (path.endsWith(".jfif", Qt::CaseInsensitive)) {
+        ok = current_image_.save(path, "JPEG");
+    } else {
+        ok = current_image_.save(path);
+    }
     if (!ok) {
         QMessageBox::warning(this, "Ошибка", "Не удалось сохранить изображение");
 
