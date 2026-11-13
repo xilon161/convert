@@ -18,6 +18,7 @@ public:
 private slots:
     void OnOpenClicked();
     void OnSaveClicked();
+    void OnBatchConvertClicked();
 private:
     QLabel* preview_;
     QComboBox* format_;

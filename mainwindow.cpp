@@ -9,6 +9,9 @@
 #include <QWidget>
 #include <QImageReader>
 #include <QDebug>
+#include <QFileInfo>
+#include <QProgressDialog>
+#include <QCoreApplication>
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -17,9 +20,12 @@ MainWindow::MainWindow(QWidget *parent)
     auto* layout = new QVBoxLayout(central);
 
     auto* open_button = new QPushButton("Открыть", this);
-    auto* save_button = new QPushButton("Сохранить как", this);
+    auto* save_button = new QPushButton("Сохранить как...", this);
+    auto* batch_button = new QPushButton("Пакетная конвертация", this);
+
+
     format_ = new QComboBox(this);
-    format_->addItems({"PPM", "BMP", "JPEG", "WEBP", "TIFF", "GIF", "PNG"});
+    format_->addItems({"BMP", "JPEG", "PNG"});
     preview_ = new QLabel("Превью", this);
     preview_->setAlignment(Qt::AlignCenter);
     preview_->setMinimumSize(400, 300);
@@ -27,6 +33,7 @@ MainWindow::MainWindow(QWidget *parent)
     layout->addWidget(open_button);
     layout->addWidget(format_);
     layout->addWidget(save_button);
+    layout->addWidget(batch_button);
     layout->addWidget(preview_);
 
     setCentralWidget(central);
@@ -35,13 +42,14 @@ MainWindow::MainWindow(QWidget *parent)
 
     connect(open_button, &QPushButton::clicked, this, &MainWindow::OnOpenClicked);
     connect(save_button, &QPushButton::clicked, this, &MainWindow::OnSaveClicked);
+    connect(batch_button, &QPushButton::clicked, this, &MainWindow::OnBatchConvertClicked);
 }
 
 MainWindow::~MainWindow() {}
 void MainWindow::OnOpenClicked()
 {
     QString path = QFileDialog::getOpenFileName(this, "Открыть изображение", "",
-                                                "Изображение (*.ppm *.bmp *.jpg *.jpeg *.jfif *.gif *.png *.ico *.cur *.svg)");
+                                                "Изображение (*.png *.jpg *.jpeg *.jfif *.bmp *.webp *.gif)");
     if (path.isEmpty()) {
         return;
     }
@@ -66,10 +74,7 @@ void MainWindow::OnSaveClicked()
     QString format = format_->currentText();
     QString extension = format.toLower();
 
-    if (extension == "jfif") {
-        extension = "jpg";
-    }
-    QString filter = format + " (*." + format.toLower() + ")";
+    QString filter = format + " (*." + extension + ")";
     QString path = QFileDialog::getSaveFileName(this, "Сохранить как", "", filter);
     if (path.isEmpty()) {
         return;
@@ -86,4 +91,66 @@ void MainWindow::OnSaveClicked()
         QMessageBox::warning(this, "Ошибка", "Не удалось сохранить изображение");
 
     }
+}
+
+void MainWindow::OnBatchConvertClicked() {
+    QStringList sourcePaths = QFileDialog::getOpenFileNames(this, "Выберите изображения", "",
+                                                            "Изображения (*.png *.jpg *.jpeg *.jfif *.bmp *.webp *.gif)");
+    if (sourcePaths.isEmpty()) {
+        return;
+    }
+
+    QString outputDir = QFileDialog::getExistingDirectory(this, "Выбрать папку для сохранения");
+    if (outputDir.isEmpty()) {
+        return;
+    }
+
+    QString targetFormat = format_->currentText();
+    QString targetExt = targetFormat.toLower();
+
+    QProgressDialog progress("Конвертация...", "Отмена", 0, sourcePaths.size(), this);
+    progress.setWindowModality(Qt::WindowModal);
+
+    int successCount = 0;
+    int errorCount = 0;
+
+    for (int i = 0; i < sourcePaths.size(); ++i) {
+        if (progress.wasCanceled()) {
+            break;
+        }
+
+        QString sourcePath = sourcePaths[i];
+        progress.setLabelText("Обработка: " + QFileInfo(sourcePath).fileName());
+        progress.setValue(i);
+        QCoreApplication::processEvents();
+
+        QImage image(sourcePath);
+        if (image.isNull()) {
+            ++errorCount;
+            continue;
+        }
+
+        QFileInfo info(sourcePath);
+        QString newName = info.completeBaseName() + "." + targetExt;
+        QString newPath = outputDir + "/" + newName;
+
+        bool ok = false;
+        if (targetFormat == "JPEG") {
+            ok = image.save(newPath, "JPEG");
+        } else {
+            ok = image.save(newPath);
+        }
+
+        if (ok) {
+            ++successCount;
+        } else {
+            ++errorCount;
+        }
+    }
+
+    progress.setValue(sourcePaths.size());
+
+    QString message = QString("Успешно конвертировано: %1\nОшибок: %2")
+                          .arg(successCount).arg(errorCount);
+    QMessageBox::information(this, "Результат", message);
 }
