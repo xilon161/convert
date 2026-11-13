@@ -49,7 +49,7 @@ MainWindow::~MainWindow() {}
 void MainWindow::OnOpenClicked()
 {
     QString path = QFileDialog::getOpenFileName(this, "Открыть изображение", "",
-                                                "Изображение (*.png *.jpg *.jpeg *.jfif *.bmp *.webp *.gif)");
+                                                "Изображение (*.png *.jpg *.jpeg *.jfif *.bmp *.webp *.gif *.ppm)");
     if (path.isEmpty()) {
         return;
     }
@@ -95,7 +95,7 @@ void MainWindow::OnSaveClicked()
 
 void MainWindow::OnBatchConvertClicked() {
     QStringList sourcePaths = QFileDialog::getOpenFileNames(this, "Выберите изображения", "",
-                                                            "Изображения (*.png *.jpg *.jpeg *.jfif *.bmp *.webp *.gif)");
+                                                            "Изображение (*.png *.jpg *.jpeg *.jfif *.bmp *.webp *.gif *.ppm)");
     if (sourcePaths.isEmpty()) {
         return;
     }
