@@ -16,17 +16,24 @@
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
+    this->setObjectName("mainWindow");
+
     auto* central = new QWidget(this);
     auto* layout = new QVBoxLayout(central);
 
     auto* open_button = new QPushButton("Открыть", this);
+    open_button->setObjectName("openButton");
     auto* save_button = new QPushButton("Сохранить как...", this);
+    save_button->setObjectName("saveButton");
     auto* batch_button = new QPushButton("Пакетная конвертация", this);
+    batch_button->setObjectName("batchButton");
 
 
     format_ = new QComboBox(this);
+    format_->setObjectName("formatComboBox");
     format_->addItems({"BMP", "JPEG", "PNG"});
     preview_ = new QLabel("Превью", this);
+    preview_->setObjectName("previewLabel");
     preview_->setAlignment(Qt::AlignCenter);
     preview_->setMinimumSize(400, 300);
 
