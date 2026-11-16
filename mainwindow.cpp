@@ -11,14 +11,14 @@
 #include <QFileInfo>
 #include <QProgressDialog>
 #include <QCoreApplication>
-#include <QRadioButton.h>
+#include <QRadioButton>
 #include <QButtonGroup>
 #include <QHBoxLayout>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QMimeData>
 #include <QUrl>
-
+#include <QDir>
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -35,6 +35,8 @@ MainWindow::MainWindow(QWidget *parent)
     auto* batch_button = new QPushButton("Пакетная конвертация", this);
     batch_button->setObjectName("batchButton");
 
+    auto* format_label = new QLabel("Выберите формат для сохранения:", this);
+    format_label->setObjectName("formatLabel");
 
     format_bmp_ = new QRadioButton("BMP", this);
     format_bmp_->setObjectName("formatBmpRadio");
@@ -59,11 +61,21 @@ MainWindow::MainWindow(QWidget *parent)
     preview_->setAlignment(Qt::AlignCenter);
     preview_->setMinimumSize(400, 300);
 
+    file_info_label_ = new QLabel("Файл не выбран", this);
+    file_info_label_->setObjectName("fileInfoLabel");
+    file_info_label_->setWordWrap(true);
+
     layout->addWidget(open_button);
+    layout->addWidget(format_label);
     layout->addLayout(format_layout);
-    layout->addWidget(save_button);
-    layout->addWidget(batch_button);
+
+    auto* buttons_layout = new QHBoxLayout();
+    buttons_layout->addWidget(save_button);
+    buttons_layout->addWidget(batch_button);
+    layout->addLayout(buttons_layout);
+
     layout->addWidget(preview_);
+    layout->addWidget(file_info_label_);
 
     setCentralWidget(central);
 
@@ -82,7 +94,28 @@ QString MainWindow::GetSelectedFormat() const {
     if (format_bmp_->isChecked()) return "BMP";
     if (format_png_->isChecked()) return "PNG";
     return "JPEG";
+}
 
+void MainWindow::UpdateFileInfo(const QString& path)
+{
+    if (path.isEmpty() || current_image_.isNull()) {
+        file_info_label_->setText("Файл не выбран");
+        return;
+    }
+
+    QFileInfo info(path);
+    QString text = QString(
+                       "Файл: %1\n"
+                       "Формат: %2\n"
+                       "Размер: %3 КБ\n"
+                       "Путь: %4"
+                       )
+                       .arg(info.fileName())
+                       .arg(info.suffix().toUpper())
+                       .arg(info.size() / 1024)
+                       .arg(info.absolutePath());
+
+    file_info_label_->setText(text);
 }
 
 void MainWindow::OnOpenClicked()
@@ -99,6 +132,8 @@ void MainWindow::OnOpenClicked()
     }
 
     current_image_ = image;
+    last_opened_path_ = path;
+    UpdateFileInfo(path);
     preview_->setPixmap(QPixmap::fromImage(current_image_).scaled(
         preview_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
 }
@@ -114,7 +149,19 @@ void MainWindow::OnSaveClicked()
     QString extension = format.toLower();
 
     QString filter = format + " (*." + extension + ")";
-    QString path = QFileDialog::getSaveFileName(this, "Сохранить как", "", filter);
+
+    QString defaultName;
+    if (!last_opened_path_.isEmpty()) {
+        QFileInfo info(last_opened_path_);
+        defaultName = info.completeBaseName() + "." + extension;
+    }
+
+    QString startDir = last_opened_path_.isEmpty()
+                           ? QDir::homePath()
+                           : QFileInfo(last_opened_path_).absolutePath();
+
+    QString path = QFileDialog::getSaveFileName(this, "Сохранить как", startDir + "/" + defaultName, filter);
+
     if (path.isEmpty()) {
         return;
     }
@@ -128,7 +175,13 @@ void MainWindow::OnSaveClicked()
     }
     if (!ok) {
         QMessageBox::warning(this, "Ошибка", "Не удалось сохранить изображение");
-
+    } else {
+        QMessageBox::information(this, "Успешно", "Изображение успешно сохранено\n" + path);
+        current_image_ = QImage();
+        last_opened_path_.clear();
+        preview_->setText("Превью");
+        preview_->setPixmap(QPixmap());
+        file_info_label_->setText("Файл не выбран");
     }
 }
 
@@ -149,6 +202,10 @@ void MainWindow::OnBatchConvertClicked() {
 
     QProgressDialog progress("Конвертация...", "Отмена", 0, sourcePaths.size(), this);
     progress.setWindowModality(Qt::WindowModal);
+    progress.setObjectName("batchProgressDialog");
+    if (auto* cancelBtn = progress.findChild<QPushButton*>()) {
+        cancelBtn->setObjectName("batchCancelButton");
+    }
 
     int successCount = 0;
     int errorCount = 0;
@@ -199,6 +256,7 @@ void MainWindow::dragEnterEvent(QDragEnterEvent *event) {
         event->acceptProposedAction();
     }
 }
+
 void MainWindow::dropEvent(QDropEvent *event) {
     const QList<QUrl> urls = event->mimeData()->urls();
     if (urls.isEmpty()) {
@@ -214,6 +272,8 @@ void MainWindow::dropEvent(QDropEvent *event) {
         return;
     }
     current_image_ = image;
+    last_opened_path_ = filePath;
+    UpdateFileInfo(filePath);
     preview_->setPixmap(QPixmap::fromImage(current_image_).scaled(
         preview_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
 }
