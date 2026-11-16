@@ -3,9 +3,10 @@
 
 #include <QMainWindow>
 #include <QImage>
+#include <QRadioButton>
 
 class QLabel;
-class QComboBox;
+class QRadioButton;
 
 class MainWindow : public QMainWindow
 {
@@ -20,8 +21,14 @@ private slots:
     void OnSaveClicked();
     void OnBatchConvertClicked();
 private:
+    QString GetSelectedFormat() const;
     QLabel* preview_;
-    QComboBox* format_;
+    QRadioButton* format_bmp_;
+    QRadioButton* format_jpeg_;
+    QRadioButton* format_png_;
     QImage current_image_;
+protected:
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
 };
 #endif // MAINWINDOW_H
