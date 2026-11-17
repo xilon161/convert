@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "version.h"
 
 #include <QFileDialog>
 #include <QLabel>
@@ -7,273 +8,717 @@
 #include <QVBoxLayout>
 #include <QWidget>
 #include <QImageReader>
-#include <QDebug>
 #include <QFileInfo>
 #include <QProgressDialog>
 #include <QCoreApplication>
+#include <QGuiApplication>
 #include <QRadioButton>
 #include <QButtonGroup>
 #include <QHBoxLayout>
+#include <QResizeEvent>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QMimeData>
 #include <QUrl>
 #include <QDir>
+#include <QGroupBox>
+#include <QFrame>
+#include <QKeyEvent>
+#include <QVector>
+#include <QTimer>
+#include <functional>
+#include <algorithm>
+
+// QLabel с подавленным sizeHint: layout не учитывает размер картинки
+// при раздаче места. Растягивается только фактором stretch в addWidget(preview_, 1)
+class PreviewLabel : public QLabel
+{
+public:
+    using QLabel::QLabel;
+
+    QSize sizeHint() const override { return {10, 10}; }
+    QSize minimumSizeHint() const override { return {0, 0}; }
+};
+
+namespace {
+
+const char* kImageFilter =
+    "Изображение (*.png *.jpg *.jpeg *.jfif *.bmp *.webp *.gif *.ppm *.tif *.tiff)";
+
+const QStringList kImageExts = {
+    "png", "jpg", "jpeg", "jfif", "bmp", "webp", "gif", "ppm", "tif", "tiff"
+};
+
+// Расширения, эквивалентные формату JPEG
+const QStringList kJpegExts = { "jpg", "jpeg", "jfif" };
+
+bool IsTiff(const QString& suffix)
+{
+    const QString s = suffix.toLower();
+    return s == "tif" || s == "tiff";
+}
+
+// Сколько страниц у файла: у TIFF считаем через QImageReader,
+// у остальных форматов всегда 1
+int CountPages(const QString& path)
+{
+    if (!IsTiff(QFileInfo(path).suffix())) {
+        return 1;
+    }
+    QImageReader reader(path);
+    int n = reader.imageCount();
+    return (n > 1) ? n : 1;
+}
+
+// Итог сохранения одного исходного файла
+struct SaveResult {
+    int saved = 0;
+    int skipped = 0;
+    QStringList failed;
+};
+
+// Единая точка сохранения: одиночное изображение или все страницы TIFF.
+// sourcePath  — исходный файл
+// outputBase  — путь результата БЕЗ расширения (например "C:/out/unit")
+// format      — "JPEG" / "BMP" / "PNG"
+// fileExt     — расширение результата ("jpg", "bmp", "png")
+// onPage      — callback прогресса onPage(page, pageCount)
+// overwrite   — true: перезаписывать (для «Сохранить как», где уже предупредили),
+//               false: пропускать существующие (для пакетного режима)
+SaveResult SaveImageFile(const QString& sourcePath, const QString& outputBase,
+                         const QString& format, const QString& fileExt,
+                         const std::function<void(int, int)>& onPage = {},
+                         bool overwrite = false)
+{
+    SaveResult result;
+    int pageCount = CountPages(sourcePath);
+
+    QImageReader reader(sourcePath);
+    // Ширина номера: 2 цифры до 99 страниц, 3 — до 999 и т. д.
+    int width = QString::number(pageCount).length();
+
+    for (int page = 0; page < pageCount; ++page) {
+        if (onPage) {
+            onPage(page, pageCount);
+        }
+
+        if (pageCount > 1) {
+            reader.jumpToImage(page);
+        }
+        QImage image = reader.read();
+        if (image.isNull()) {
+            result.failed << QFileInfo(sourcePath).fileName()
+            + QString(" (страница %1)").arg(page + 1);
+            continue;
+        }
+
+        // Именование: unit.tiff -> unit_01.jpg, unit_02.jpg...;
+        // одна страница -> unit.jpg
+        QString name;
+        if (pageCount > 1) {
+            name = QString("%1_%2.%3")
+            .arg(outputBase)
+                .arg(page + 1, width, 10, QLatin1Char('0'))
+                .arg(fileExt);
+        } else {
+            name = outputBase + "." + fileExt;
+        }
+
+        if (!overwrite && QFileInfo::exists(name)) {
+            ++result.skipped;
+            continue;
+        }
+
+        if (image.save(name, format.toLatin1().constData())) {
+            ++result.saved;
+        } else {
+            result.failed << QFileInfo(name).fileName();
+        }
+    }
+    return result;
+}
+
+} // namespace
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
-    this->setObjectName("mainWindow");
+    setObjectName("mainWindow");
+    setWindowTitle(QString("Convert %1").arg(APP_VERSION_STR));
+    setMinimumSize(560, 560);
 
     auto* central = new QWidget(this);
     auto* layout = new QVBoxLayout(central);
+    layout->setContentsMargins(16, 16, 16, 16);
+    layout->setSpacing(12);
 
-    auto* open_button = new QPushButton("Открыть", this);
+    // --- Блок «Файл» ---
+    auto* file_group = new QGroupBox("Файл", this);
+    file_group->setObjectName("fileGroup");
+    auto* file_layout = new QVBoxLayout(file_group);
+    file_layout->setSpacing(8);
+
+    auto* open_button = new QPushButton("Открыть...", this);
     open_button->setObjectName("openButton");
-    auto* save_button = new QPushButton("Сохранить как...", this);
-    save_button->setObjectName("saveButton");
-    auto* batch_button = new QPushButton("Пакетная конвертация", this);
-    batch_button->setObjectName("batchButton");
-
-    auto* format_label = new QLabel("Выберите формат для сохранения:", this);
-    format_label->setObjectName("formatLabel");
-
-    format_bmp_ = new QRadioButton("BMP", this);
-    format_bmp_->setObjectName("formatBmpRadio");
-    format_jpeg_ = new QRadioButton("JPEG", this);
-    format_jpeg_->setObjectName("formatJpegRadio");
-    format_jpeg_->setChecked(true);
-    format_png_ = new QRadioButton("PNG", this);
-    format_png_->setObjectName("formatPngRadio");
-
-    auto* format_layout = new QHBoxLayout();
-    format_layout->addWidget(format_jpeg_);
-    format_layout->addWidget(format_bmp_);
-    format_layout->addWidget(format_png_);
-
-    auto* format_group = new QButtonGroup(this);
-    format_group->addButton(format_jpeg_);
-    format_group->addButton(format_bmp_);
-    format_group->addButton(format_png_);
-
-    preview_ = new QLabel("Превью", this);
-    preview_->setObjectName("previewLabel");
-    preview_->setAlignment(Qt::AlignCenter);
-    preview_->setMinimumSize(400, 300);
+    // NoFocus: кнопки не забирают клавиатурный фокус — стрелки всегда
+    // всплывают до keyPressEvent окна и листают пейджер
+    open_button->setFocusPolicy(Qt::NoFocus);
 
     file_info_label_ = new QLabel("Файл не выбран", this);
     file_info_label_->setObjectName("fileInfoLabel");
     file_info_label_->setWordWrap(true);
 
-    layout->addWidget(open_button);
-    layout->addWidget(format_label);
-    layout->addLayout(format_layout);
+    file_layout->addWidget(open_button);
+    file_layout->addWidget(file_info_label_);
+
+    // --- Блок «Превью» ---
+    preview_ = new PreviewLabel("Превью", this);
+    preview_->setObjectName("previewLabel");
+    preview_->setAlignment(Qt::AlignCenter);
+    preview_->setFrameShape(QFrame::StyledPanel);
+    // Ignored: layout отдаёт превью всё свободное место, не глядя на картинку;
+    // иначе большая картинка выдавливает соседние блоки
+    preview_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    preview_->setScaledContents(false); // масштабируем сами в UpdatePreview
+    // Фильтр: пересчёт масштаба при любом изменении геометрии label'а
+    preview_->installEventFilter(this);
+
+    // --- Навигация: плоский пейджер (файлы + страницы TIFF) ---
+    prev_button_ = new QPushButton("◀", this);
+    prev_button_->setObjectName("navPrevButton");
+    prev_button_->setToolTip("Предыдущая страница (стрелка влево)");
+    prev_button_->setEnabled(false);
+    prev_button_->setFocusPolicy(Qt::NoFocus);
+
+    nav_label_ = new QLabel(this);
+    nav_label_->setObjectName("navLabel");
+    nav_label_->setAlignment(Qt::AlignCenter);
+
+    next_button_ = new QPushButton("▶", this);
+    next_button_->setObjectName("navNextButton");
+    next_button_->setToolTip("Следующая страница (стрелка вправо)");
+    next_button_->setEnabled(false);
+    next_button_->setFocusPolicy(Qt::NoFocus);
+
+    auto* nav_layout = new QHBoxLayout();
+    nav_layout->addWidget(prev_button_);
+    nav_layout->addWidget(nav_label_, 1);
+    nav_layout->addWidget(next_button_);
+
+    // --- Блок «Сохранение» ---
+    auto* save_group = new QGroupBox("Сохранение", this);
+    save_group->setObjectName("saveGroup");
+    auto* save_layout = new QVBoxLayout(save_group);
+    save_layout->setSpacing(8);
+
+    auto* format_label = new QLabel("Формат для сохранения:", this);
+    format_label->setObjectName("formatLabel");
+
+    // NoFocus на радиокнопках: нет рамки фокуса и нет перехвата стрелок
+    // под смену выбора в группе. Выбор формата — мышью
+    format_bmp_ = new QRadioButton("BMP", this);
+    format_bmp_->setObjectName("formatBmpRadio");
+    format_bmp_->setFocusPolicy(Qt::NoFocus);
+
+    format_jpeg_ = new QRadioButton("JPEG", this);
+    format_jpeg_->setObjectName("formatJpegRadio");
+    format_jpeg_->setChecked(true);
+    format_jpeg_->setFocusPolicy(Qt::NoFocus);
+
+    format_png_ = new QRadioButton("PNG", this);
+    format_png_->setObjectName("formatPngRadio");
+    format_png_->setFocusPolicy(Qt::NoFocus);
+
+    format_group_ = new QButtonGroup(this);
+    format_group_->addButton(format_jpeg_);
+    format_group_->addButton(format_bmp_);
+    format_group_->addButton(format_png_);
+
+    auto* format_layout = new QHBoxLayout();
+    format_layout->addWidget(format_jpeg_);
+    format_layout->addWidget(format_bmp_);
+    format_layout->addWidget(format_png_);
+    format_layout->addStretch();
 
     auto* buttons_layout = new QHBoxLayout();
+    buttons_layout->setSpacing(8);
+    auto* save_button = new QPushButton("Сохранить как...", this);
+    save_button->setObjectName("saveButton");
+    save_button->setFocusPolicy(Qt::NoFocus);
+
+    auto* batch_button = new QPushButton("Пакетная конвертация", this);
+    batch_button->setObjectName("batchButton");
+    batch_button->setFocusPolicy(Qt::NoFocus);
+
     buttons_layout->addWidget(save_button);
     buttons_layout->addWidget(batch_button);
-    layout->addLayout(buttons_layout);
 
-    layout->addWidget(preview_);
-    layout->addWidget(file_info_label_);
+    save_layout->addWidget(format_label);
+    save_layout->addLayout(format_layout);
+    save_layout->addLayout(buttons_layout);
+
+    // --- Сборка ---
+    layout->addWidget(file_group);
+    layout->addWidget(preview_, 1); // stretch=1: превью забирает всё свободное место
+    layout->addLayout(nav_layout);
+    layout->addWidget(save_group);
 
     setCentralWidget(central);
-
-    qDebug() << "Support read formats:" << QImageReader::supportedImageFormats();
 
     connect(open_button, &QPushButton::clicked, this, &MainWindow::OnOpenClicked);
     connect(save_button, &QPushButton::clicked, this, &MainWindow::OnSaveClicked);
     connect(batch_button, &QPushButton::clicked, this, &MainWindow::OnBatchConvertClicked);
-    this->setAcceptDrops(true);
+    connect(prev_button_, &QPushButton::clicked, this, &MainWindow::OnPrevClicked);
+    connect(next_button_, &QPushButton::clicked, this, &MainWindow::OnNextClicked);
+    setAcceptDrops(true);
 }
 
 MainWindow::~MainWindow() {}
 
-QString MainWindow::GetSelectedFormat() const {
+QString MainWindow::GetSelectedFormat() const
+{
     if (format_jpeg_->isChecked()) return "JPEG";
     if (format_bmp_->isChecked()) return "BMP";
     if (format_png_->isChecked()) return "PNG";
     return "JPEG";
 }
 
-void MainWindow::UpdateFileInfo(const QString& path)
+// Путь текущей записи; пустая строка, если ничего не открыто
+QString MainWindow::CurrentPath() const
 {
-    if (path.isEmpty() || current_image_.isNull()) {
+    return (entry_index_ >= 0 && entry_index_ < entries_.size())
+    ? entries_[entry_index_].path
+    : QString();
+}
+
+// Разворачиваем набор файлов в плоский список записей:
+// каждый файл — 1 запись, многостраничный TIFF — по записи на страницу.
+// В памяти остаются только пути, картинок нет
+void MainWindow::BuildEntries(const QStringList& paths)
+{
+    entries_.clear();
+    for (const QString& p : paths) {
+        int n = CountPages(p);
+        for (int page = 0; page < n; ++page) {
+            entries_.push_back({p, page, n});
+        }
+    }
+    entry_index_ = entries_.isEmpty() ? -1 : 0;
+}
+
+// Декодирует только текущую запись: память постоянна — ровно одна картинка.
+// Битые файлы выбрасываются из пейджера целиком, листание продолжается
+// со следующей записи
+bool MainWindow::LoadEntry(int index)
+{
+    if (index < 0 || index >= entries_.size()) {
+        return false;
+    }
+
+    QGuiApplication::setOverrideCursor(Qt::WaitCursor);
+
+    // Копия: entries_ может быть изменён ниже, а запись уже не будет валидна
+    const PageEntry entry = entries_[index];
+    QImageReader reader(entry.path);
+    if (entry.pageCount > 1) {
+        reader.jumpToImage(entry.page); // чтение одной страницы TIFF
+    }
+    QImage image = reader.read();
+
+    QGuiApplication::restoreOverrideCursor();
+
+    if (image.isNull()) {
+        // Файл не читается (битые данные, подделанное расширение):
+        // убираем ВСЕ его записи из пейджера и остаёмся на том же индексе —
+        // теперь там лежит следующая запись
+        QMessageBox::warning(this, "Пропуск файла",
+                             "Не удалось открыть изображение:\n" + entry.path
+                                 + "\n\nЗапись пропущена, листание продолжится со следующей.");
+
+        entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+                                      [&entry](const PageEntry& e) { return e.path == entry.path; }),
+                       entries_.end());
+
+        if (entries_.isEmpty()) {
+            ResetState(); // открытыми остались только битые — чистое состояние
+            return false;
+        }
+        if (index >= entries_.size()) {
+            index = entries_.size() - 1; // удалили хвост — остаёмся на последней
+        }
+        return LoadEntry(index); // тот же индекс теперь указывает на следующую запись
+    }
+
+    entry_index_ = index;
+    current_image_ = image; // присваивание освобождает предыдущую картинку
+    UpdateFileInfo();
+    UpdateNav();
+    // Отложенный вызов: если геометрия превью не менялась, QEvent::Resize
+    // не придёт, а pixmap ещё не отмасштабирован
+    QTimer::singleShot(0, this, &MainWindow::UpdatePreview);
+    return true;
+}
+
+void MainWindow::UpdateFileInfo()
+{
+    if (entry_index_ < 0 || entry_index_ >= entries_.size()) {
         file_info_label_->setText("Файл не выбран");
         return;
     }
 
-    QFileInfo info(path);
+    const PageEntry& e = entries_[entry_index_];
+    QFileInfo info(e.path);
+
+    // Строка про страницу — только у многостраничного TIFF
+    QString pagePart;
+    if (e.pageCount > 1) {
+        pagePart = QString("\nСтраница: %1 из %2").arg(e.page + 1).arg(e.pageCount);
+    }
+
     QString text = QString(
                        "Файл: %1\n"
                        "Формат: %2\n"
-                       "Размер: %3 КБ\n"
-                       "Путь: %4"
-                       )
+                       "Размер: %3 КБ%4\n"
+                       "Путь: %5")
                        .arg(info.fileName())
                        .arg(info.suffix().toUpper())
                        .arg(info.size() / 1024)
+                       .arg(pagePart)
                        .arg(info.absolutePath());
 
     file_info_label_->setText(text);
 }
 
-void MainWindow::OnOpenClicked()
+void MainWindow::UpdateNav()
 {
-    QString path = QFileDialog::getOpenFileName(this, "Открыть изображение", "",
-                                                "Изображение (*.png *.jpg *.jpeg *.jfif *.bmp *.webp *.gif *.ppm)");
-    if (path.isEmpty()) {
-        return;
-    }
-    QImage image(path);
-    if (image.isNull()) {
-        QMessageBox::warning(this, "Ошибка", "Не удалось открыть изображение");
+    bool have = entry_index_ >= 0 && !entries_.isEmpty();
+    prev_button_->setEnabled(have && entry_index_ > 0);
+    next_button_->setEnabled(have && entry_index_ + 1 < entries_.size());
+    nav_label_->setText(have && entries_.size() > 1
+                            ? QString("%1 / %2").arg(entry_index_ + 1).arg(entries_.size())
+                            : QString());
+}
+
+// Масштабирование строго по contentsRect(): рамка не входит в область изображения.
+// KeepAspectRatio гарантирует полное вхождение картинки в область
+void MainWindow::UpdatePreview()
+{
+    if (current_image_.isNull()) {
+        preview_->setText("Превью");
+        preview_->setPixmap(QPixmap());
         return;
     }
 
-    current_image_ = image;
-    last_opened_path_ = path;
-    UpdateFileInfo(path);
+    QSize area = preview_->contentsRect().size();
+    if (area.isEmpty()) {
+        return;
+    }
+
     preview_->setPixmap(QPixmap::fromImage(current_image_).scaled(
-        preview_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        area, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+}
+
+void MainWindow::ResetState()
+{
+    current_image_ = QImage();
+    entries_.clear();
+    entry_index_ = -1;
+    preview_->setText("Превью");
+    preview_->setPixmap(QPixmap());
+    file_info_label_->setText("Файл не выбран");
+    UpdateNav();
+}
+
+void MainWindow::OnPrevClicked() { LoadEntry(entry_index_ - 1); }
+void MainWindow::OnNextClicked() { LoadEntry(entry_index_ + 1); }
+
+// Стрелки дублируют кнопки ◀ ▶. Все фокусируемые виджеты окна с NoFocus,
+// поэтому клавиши доходят сюда, а не к кнопкам/радиогруппе
+void MainWindow::keyPressEvent(QKeyEvent* event)
+{
+    if (event->key() == Qt::Key_Left && prev_button_->isEnabled()) {
+        OnPrevClicked();
+        return;
+    }
+    if (event->key() == Qt::Key_Right && next_button_->isEnabled()) {
+        OnNextClicked();
+        return;
+    }
+    QMainWindow::keyPressEvent(event);
+}
+
+// Перехват QEvent::Resize у превью: покрывает «поздние» пересчёты layout'а,
+// после которых resizeEvent окна уже не приходит
+bool MainWindow::eventFilter(QObject* watched, QEvent* event)
+{
+    if (watched == preview_ && event->type() == QEvent::Resize) {
+        QTimer::singleShot(0, this, &MainWindow::UpdatePreview);
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
+void MainWindow::resizeEvent(QResizeEvent *event)
+{
+    QMainWindow::resizeEvent(event);
+}
+
+void MainWindow::OnOpenClicked()
+{
+    // Мультивыбор: выбранный список файлов становится списком пейджера
+    QStringList paths = QFileDialog::getOpenFileNames(this, "Открыть изображения", "",
+                                                      kImageFilter);
+    if (paths.isEmpty()) {
+        return;
+    }
+    BuildEntries(paths);
+    if (LoadEntry(0) && entries_.size() > 1) {
+        QMessageBox::information(this, "Открыто",
+                                 QString("Выбрано страниц: %1.\n"
+                                         "Листайте кнопками ◀ ▶ или стрелками ← →.").arg(entries_.size()));
+    }
 }
 
 void MainWindow::OnSaveClicked()
 {
-    if (current_image_.isNull()) {
+    QString currentPath = CurrentPath();
+    if (current_image_.isNull() || currentPath.isEmpty()) {
         QMessageBox::warning(this, "Ошибка", "Сначала откройте изображение");
         return;
     }
 
     QString format = GetSelectedFormat();
-    QString extension = format.toLower();
+    QString fileExt = (format == "JPEG") ? "jpg" : format.toLower();
 
-    QString filter = format + " (*." + extension + ")";
+    QString filter = format + " (*." + fileExt + ")";
 
-    QString defaultName;
-    if (!last_opened_path_.isEmpty()) {
-        QFileInfo info(last_opened_path_);
-        defaultName = info.completeBaseName() + "." + extension;
-    }
+    QFileInfo srcInfo(currentPath);
+    QString defaultName = srcInfo.completeBaseName() + "." + fileExt;
+    QString startDir = srcInfo.absolutePath();
 
-    QString startDir = last_opened_path_.isEmpty()
-                           ? QDir::homePath()
-                           : QFileInfo(last_opened_path_).absolutePath();
-
-    QString path = QFileDialog::getSaveFileName(this, "Сохранить как", startDir + "/" + defaultName, filter);
+    QString path = QFileDialog::getSaveFileName(this, "Сохранить как",
+                                                startDir + "/" + defaultName, filter);
 
     if (path.isEmpty()) {
         return;
     }
 
-    bool ok = false;
+    // Нормализация расширения: пустое — дописать; чужое — заменить
+    QFileInfo fi(path);
+    QString ext = fi.suffix().toLower();
+    bool isJpegName = kJpegExts.contains(ext);
 
-    if (path.endsWith(".jfif", Qt::CaseInsensitive)) {
-        ok = current_image_.save(path, "JPEG");
-    } else {
-        ok = current_image_.save(path);
+    if (ext.isEmpty()) {
+        path += "." + fileExt;
+    } else if (format == "JPEG") {
+        if (!isJpegName) {
+            path.chop(ext.length());
+            path += fileExt;
+        }
+    } else if (ext != format.toLower()) {
+        path.chop(ext.length());
+        path += fileExt;
     }
+
+    // Сколько страниц у исходника — вне зависимости от того, какая открыта
+    int pages = IsTiff(srcInfo.suffix()) ? CountPages(currentPath) : 1;
+
+    if (pages > 1) {
+        auto answer = QMessageBox::question(
+            this, "Многостраничный TIFF",
+            QString("Файл содержит %1 страниц.\n\n"
+                    "Да — сохранить все страницы (%2_01, %2_02, ...)\n"
+                    "Нет — только открытую страницу")
+                .arg(pages)
+                .arg(fi.completeBaseName()),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::Yes);
+
+        if (answer == QMessageBox::Yes) {
+            QString outputBase = fi.absolutePath() + "/" + fi.completeBaseName();
+
+            QProgressDialog progress("Сохранение страниц...", "Отмена", 0, pages, this);
+            progress.setWindowModality(Qt::WindowModal);
+            progress.setObjectName("savePagesProgressDialog");
+
+            bool canceled = false;
+            SaveResult r = SaveImageFile(
+                currentPath, outputBase, format, fileExt,
+                [&](int page, int pageCount) {
+                    progress.setLabelText(
+                        QString("Сохранение: страница %1 из %2")
+                            .arg(page + 1).arg(pageCount));
+                    progress.setValue(page);
+                    QCoreApplication::processEvents(); // не даём UI зависнуть
+                    if (progress.wasCanceled()) {
+                        canceled = true;
+                    }
+                },
+                true /* перезапись: предупреждение уже было в диалоге сохранения */);
+
+            progress.setValue(progress.maximum());
+
+            QString message = canceled
+                                  ? QString("Отменено. Сохранено страниц: %1\nОшибок: %2")
+                                        .arg(r.saved).arg(r.failed.size())
+                                  : QString("Сохранено страниц: %1\nОшибок: %2")
+                                        .arg(r.saved).arg(r.failed.size());
+
+            if (r.failed.isEmpty() && !canceled) {
+                QMessageBox::information(this, "Успешно", message);
+            } else {
+                if (!r.failed.isEmpty()) {
+                    message += "\n\nНе удалось сохранить:\n" + r.failed.join("\n");
+                }
+                QMessageBox::warning(this, "Результат", message);
+            }
+            ResetState();
+            return;
+        }
+        // «Нет» — сохранить только открытую страницу (продолжение ниже)
+    }
+
+    QGuiApplication::setOverrideCursor(Qt::WaitCursor);
+    bool ok = current_image_.save(path, format.toLatin1().constData());
+    QGuiApplication::restoreOverrideCursor();
+
     if (!ok) {
         QMessageBox::warning(this, "Ошибка", "Не удалось сохранить изображение");
-    } else {
-        QMessageBox::information(this, "Успешно", "Изображение успешно сохранено\n" + path);
-        current_image_ = QImage();
-        last_opened_path_.clear();
-        preview_->setText("Превью");
-        preview_->setPixmap(QPixmap());
-        file_info_label_->setText("Файл не выбран");
+        return;
     }
+
+    QMessageBox::information(this, "Успешно",
+                             "Изображение успешно сохранено\n" + path);
+    ResetState();
 }
 
-void MainWindow::OnBatchConvertClicked() {
-    QStringList sourcePaths = QFileDialog::getOpenFileNames(this, "Выберите изображения", "",
-                                                            "Изображение (*.png *.jpg *.jpeg *.jfif *.bmp *.webp *.gif *.ppm)");
+void MainWindow::OnBatchConvertClicked()
+{
+    QStringList sourcePaths = QFileDialog::getOpenFileNames(
+        this, "Выберите изображения", "", kImageFilter);
     if (sourcePaths.isEmpty()) {
         return;
     }
 
-    QString outputDir = QFileDialog::getExistingDirectory(this, "Выбрать папку для сохранения");
+    QString outputDir = QFileDialog::getExistingDirectory(
+        this, "Выбрать папку для сохранения");
     if (outputDir.isEmpty()) {
         return;
     }
 
     QString targetFormat = GetSelectedFormat();
-    QString targetExt = targetFormat.toLower();
+    QString fileExt = (targetFormat == "JPEG") ? "jpg" : targetFormat.toLower();
 
-    QProgressDialog progress("Конвертация...", "Отмена", 0, sourcePaths.size(), this);
+    // Сумма страниц всех файлов — честная шкала общего прогресса
+    int totalPages = 0;
+    QVector<int> pageCounts;
+    for (const QString& path : sourcePaths) {
+        int pages = CountPages(path);
+        pageCounts.push_back(pages);
+        totalPages += pages;
+    }
+
+    QProgressDialog progress("Конвертация...", "Отмена", 0, totalPages, this);
     progress.setWindowModality(Qt::WindowModal);
     progress.setObjectName("batchProgressDialog");
     if (auto* cancelBtn = progress.findChild<QPushButton*>()) {
         cancelBtn->setObjectName("batchCancelButton");
     }
 
-    int successCount = 0;
-    int errorCount = 0;
+    SaveResult totals;
+    int currentPage = 0;
+    bool canceled = false;
 
-    for (int i = 0; i < sourcePaths.size(); ++i) {
+    for (int i = 0; i < sourcePaths.size() && !canceled; ++i) {
         if (progress.wasCanceled()) {
             break;
         }
 
-        QString sourcePath = sourcePaths[i];
-        progress.setLabelText("Обработка: " + QFileInfo(sourcePath).fileName());
-        progress.setValue(i);
-        QCoreApplication::processEvents();
+        QFileInfo info(sourcePaths[i]);
+        QString sourceSuffix = info.suffix().toLower();
 
-        QImage image(sourcePath);
-        if (image.isNull()) {
-            ++errorCount;
+        // Файл уже в целевом формате — пропуск, иначе исходник был бы перезаписан
+        bool sameFormat =
+            (targetFormat == "JPEG") ? kJpegExts.contains(sourceSuffix)
+                                     : (sourceSuffix == fileExt);
+        if (sameFormat) {
+            totals.skipped += pageCounts[i];
+            currentPage += pageCounts[i];
             continue;
         }
 
-        QFileInfo info(sourcePath);
-        QString newName = info.completeBaseName() + "." + targetExt;
-        QString newPath = outputDir + "/" + newName;
+        progress.setLabelText("Обработка: " + info.fileName());
+        QCoreApplication::processEvents();
 
-        bool ok = false;
-        if (targetFormat == "JPEG") {
-            ok = image.save(newPath, "JPEG");
-        } else {
-            ok = image.save(newPath);
-        }
+        QString outputBase = outputDir + "/" + info.completeBaseName();
 
-        if (ok) {
-            ++successCount;
-        } else {
-            ++errorCount;
-        }
+        SaveResult r = SaveImageFile(
+            sourcePaths[i], outputBase, targetFormat, fileExt,
+            [&](int page, int pageCount) {
+                progress.setLabelText(
+                    QString("Обработка: %1 (страница %2 из %3)")
+                        .arg(info.fileName()).arg(page + 1).arg(pageCount));
+                progress.setValue(currentPage + page);
+                QCoreApplication::processEvents();
+                if (progress.wasCanceled()) {
+                    canceled = true;
+                }
+            },
+            false /* существующие файлы не перезаписывать */);
+
+        currentPage += pageCounts[i];
+        totals.saved += r.saved;
+        totals.skipped += r.skipped;
+        totals.failed << r.failed;
     }
 
-    progress.setValue(sourcePaths.size());
+    progress.setValue(progress.maximum());
 
-    QString message = QString("Успешно конвертировано: %1\nОшибок: %2")
-                          .arg(successCount).arg(errorCount);
+    QString message = QString("Успешно конвертировано: %1\n"
+                              "Пропущено (уже в целевом формате или имя занято): %2\n"
+                              "Ошибок: %3")
+                          .arg(totals.saved)
+                          .arg(totals.skipped)
+                          .arg(totals.failed.size());
+
+    if (!totals.failed.isEmpty()) {
+        message += "\n\nНе удалось обработать:\n" + totals.failed.join("\n");
+    }
+
     QMessageBox::information(this, "Результат", message);
 }
 
-void MainWindow::dragEnterEvent(QDragEnterEvent *event) {
-    if (event->mimeData()->hasUrls()) {
-        event->acceptProposedAction();
+void MainWindow::dragEnterEvent(QDragEnterEvent *event)
+{
+    // Принять drag, только если среди переносимых файлов есть картинка
+    const QList<QUrl> urls = event->mimeData()->urls();
+    for (const QUrl& url : urls) {
+        QString suffix = QFileInfo(url.toLocalFile()).suffix().toLower();
+        if (kImageExts.contains(suffix)) {
+            event->acceptProposedAction();
+            return;
+        }
     }
 }
 
-void MainWindow::dropEvent(QDropEvent *event) {
+void MainWindow::dropEvent(QDropEvent *event)
+{
+    // Собираем ВСЕ подходящие файлы — каждый станет элементом пейджера
+    QStringList files;
     const QList<QUrl> urls = event->mimeData()->urls();
-    if (urls.isEmpty()) {
+    for (const QUrl& url : urls) {
+        QString filePath = url.toLocalFile();
+        if (kImageExts.contains(QFileInfo(filePath).suffix().toLower())) {
+            files << filePath;
+        }
+    }
+    if (files.isEmpty()) {
         return;
     }
-    QString filePath = urls.first().toLocalFile();
-    if (filePath.isEmpty()) {
-        return;
+
+    BuildEntries(files);
+    if (LoadEntry(0) && entries_.size() > 1) {
+        QMessageBox::information(this, "Открыто",
+                                 QString("Выбрано страниц: %1.\n"
+                                         "Листайте кнопками ◀ ▶ или стрелками ← →.").arg(entries_.size()));
     }
-    QImage image(filePath);
-    if (image.isNull()) {
-        QMessageBox::warning(this, "Ошибка", "Не удалось открыть изображение");
-        return;
-    }
-    current_image_ = image;
-    last_opened_path_ = filePath;
-    UpdateFileInfo(filePath);
-    preview_->setPixmap(QPixmap::fromImage(current_image_).scaled(
-        preview_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
 }
