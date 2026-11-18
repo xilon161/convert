@@ -2,6 +2,7 @@
 #include <QLockFile>
 #include <QStandardPaths>
 #include <QMessageBox>
+#include <QDir>
 #include "mainwindow.h"
 
 int main(int argc, char *argv[])

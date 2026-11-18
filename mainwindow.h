@@ -31,7 +31,6 @@ public:
 protected:
     // Ресайз окна больше не используется для масштабирования превью —
     // за это отвечает eventFilter на label'е. Оставлен для симметрии с базой
-    void resizeEvent(QResizeEvent *event) override;
     void dragEnterEvent(QDragEnterEvent *event) override;
     void dropEvent(QDropEvent *event) override;
     // Перехват QEvent::Resize у превью: layout может доуточнять геометрию

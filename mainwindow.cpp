@@ -15,7 +15,6 @@
 #include <QRadioButton>
 #include <QButtonGroup>
 #include <QHBoxLayout>
-#include <QResizeEvent>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QMimeData>
@@ -329,20 +328,25 @@ bool MainWindow::LoadEntry(int index)
 
     if (image.isNull()) {
         // Файл не читается (битые данные, подделанное расширение):
-        // убираем ВСЕ его записи из пейджера и остаёмся на том же индексе —
-        // теперь там лежит следующая запись
-        QMessageBox::warning(this, "Пропуск файла",
-                             "Не удалось открыть изображение:\n" + entry.path
-                                 + "\n\nЗапись пропущена, листание продолжится со следующей.");
-
+        // сначала убираем ВСЕ его записи из пейджера, и только потом
+        // решаем, что сообщить пользователю — от этого зависит,
+        // остались ли записи для листания
         entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
                                       [&entry](const PageEntry& e) { return e.path == entry.path; }),
                        entries_.end());
 
         if (entries_.isEmpty()) {
-            ResetState(); // открытыми остались только битые — чистое состояние
+            // Битым был единственный файл: пейджер пуст, продолжать нечего
+            QMessageBox::warning(this, "Ошибка",
+                                 "Не удалось открыть изображение:\n" + entry.path);
+            ResetState();
             return false;
         }
+
+        QMessageBox::warning(this, "Пропуск файла",
+                             "Не удалось открыть изображение:\n" + entry.path
+                                 + "\n\nЗапись пропущена, листание продолжится со следующей.");
+
         if (index >= entries_.size()) {
             index = entries_.size() - 1; // удалили хвост — остаёмся на последней
         }
@@ -400,7 +404,13 @@ void MainWindow::UpdateNav()
 }
 
 // Масштабирование строго по contentsRect(): рамка не входит в область изображения.
-// KeepAspectRatio гарантирует полное вхождение картинки в область
+// KeepAspectRatio гарантирует полное вхождение картинки в область.
+//
+// Порядок операций важен для памяти: сначала ужимаем QImage (в миллионы раз
+// меньше исходника), и только маленький результат превращаем в QPixmap.
+// Обратный порядок — fromImage(current_image_).scaled(...) — создавал
+// полноразмерную копию декодированного изображения на каждый показ
+// и каждый ресайз окна (для 11384x4221 это ~183 МБ на копию)
 void MainWindow::UpdatePreview()
 {
     if (current_image_.isNull()) {
@@ -414,8 +424,9 @@ void MainWindow::UpdatePreview()
         return;
     }
 
-    preview_->setPixmap(QPixmap::fromImage(current_image_).scaled(
-        area, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    preview_->setPixmap(QPixmap::fromImage(
+        current_image_.scaled(area, Qt::KeepAspectRatio,
+                              Qt::SmoothTransformation)));
 }
 
 void MainWindow::ResetState()
@@ -455,11 +466,6 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         QTimer::singleShot(0, this, &MainWindow::UpdatePreview);
     }
     return QMainWindow::eventFilter(watched, event);
-}
-
-void MainWindow::resizeEvent(QResizeEvent *event)
-{
-    QMainWindow::resizeEvent(event);
 }
 
 void MainWindow::OnOpenClicked()
@@ -523,13 +529,14 @@ void MainWindow::OnSaveClicked()
     int pages = IsTiff(srcInfo.suffix()) ? CountPages(currentPath) : 1;
 
     if (pages > 1) {
+        // Мульти-arg: оба значения подставляются за один проход, и плейсхолдер
+        // %2 (имя файла) корректно заполняется в обоих местах текста
         auto answer = QMessageBox::question(
             this, "Многостраничный TIFF",
             QString("Файл содержит %1 страниц.\n\n"
                     "Да — сохранить все страницы (%2_01, %2_02, ...)\n"
                     "Нет — только открытую страницу")
-                .arg(pages)
-                .arg(fi.completeBaseName()),
+                .arg(QString::number(pages), fi.completeBaseName()),
             QMessageBox::Yes | QMessageBox::No,
             QMessageBox::Yes);
 
@@ -539,6 +546,11 @@ void MainWindow::OnSaveClicked()
             QProgressDialog progress("Сохранение страниц...", "Отмена", 0, pages, this);
             progress.setWindowModality(Qt::WindowModal);
             progress.setObjectName("savePagesProgressDialog");
+            // Имя кнопке нужно для UI-автоматизации: QA обращается к ней
+            // по objectName, а не ищет по тексту «Отмена»
+            if (auto* cancelBtn = progress.findChild<QPushButton*>()) {
+                cancelBtn->setObjectName("savePagesCancelButton");
+            }
 
             bool canceled = false;
             SaveResult r = SaveImageFile(
@@ -586,8 +598,12 @@ void MainWindow::OnSaveClicked()
         return;
     }
 
-    QMessageBox::information(this, "Успешно",
-                             "Изображение успешно сохранено\n" + path);
+    // Различимый результат для QA: у многостраничного TIFF здесь сохранена
+    // ровно одна страница из многих, тест должен это видеть
+    QString okMessage = (pages > 1)
+                            ? "Изображение успешно сохранено (только открытая страница)\n" + path
+                            : "Изображение успешно сохранено\n" + path;
+    QMessageBox::information(this, "Успешно", okMessage);
     ResetState();
 }
 
@@ -608,10 +624,12 @@ void MainWindow::OnBatchConvertClicked()
     QString targetFormat = GetSelectedFormat();
     QString fileExt = (targetFormat == "JPEG") ? "jpg" : targetFormat.toLower();
 
-    // Сумма страниц всех файлов — честная шкала общего прогресса
+    // Сумма страниц всех файлов — честная шкала общего прогресса.
+    // std::as_const: цикл по не-константному QStringList может «отцепить»
+    // данные при неявном разделении — константность это исключает
     int totalPages = 0;
     QVector<int> pageCounts;
-    for (const QString& path : sourcePaths) {
+    for (const QString& path : std::as_const(sourcePaths)) {
         int pages = CountPages(path);
         pageCounts.push_back(pages);
         totalPages += pages;
