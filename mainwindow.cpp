@@ -24,6 +24,7 @@
 #include <QFrame>
 #include <QKeyEvent>
 #include <QVector>
+#include <QHash>
 #include <QTimer>
 #include <functional>
 #include <algorithm>
@@ -48,7 +49,10 @@ const QStringList kImageExts = {
     "png", "jpg", "jpeg", "jfif", "bmp", "webp", "gif", "ppm", "tif", "tiff"
 };
 
-// Расширения, эквивалентные формату JPEG
+// Расширения, эквивалентные формату JPEG. Используется ТОЛЬКО для нормализации
+// имени при «Сохранить как»: если пользователь вписал photo.jpg — не задваиваем.
+// В проверках «уже в целевом формате» НЕ используется: jfif и jpg должны
+// реально пересохраняться в .jpeg (см. комментарий в OnBatchConvertClicked)
 const QStringList kJpegExts = { "jpg", "jpeg", "jfif" };
 
 bool IsTiff(const QString& suffix)
@@ -80,10 +84,11 @@ struct SaveResult {
 // sourcePath  — исходный файл
 // outputBase  — путь результата БЕЗ расширения (например "C:/out/unit")
 // format      — "JPEG" / "BMP" / "PNG"
-// fileExt     — расширение результата ("jpg", "bmp", "png")
+// fileExt     — расширение результата ("jpeg", "bmp", "png")
 // onPage      — callback прогресса onPage(page, pageCount)
-// overwrite   — true: перезаписывать (для «Сохранить как», где уже предупредили),
-//               false: пропускать существующие (для пакетного режима)
+// overwrite   — true: перезаписывать (для «Сохранить как»/«Сохранить все»,
+//               где уже предупредили), false: пропускать существующие
+//               (для пакетного режима)
 SaveResult SaveImageFile(const QString& sourcePath, const QString& outputBase,
                          const QString& format, const QString& fileExt,
                          const std::function<void(int, int)>& onPage = {},
@@ -111,8 +116,8 @@ SaveResult SaveImageFile(const QString& sourcePath, const QString& outputBase,
             continue;
         }
 
-        // Именование: unit.tiff -> unit_01.jpg, unit_02.jpg...;
-        // одна страница -> unit.jpg
+        // Именование: unit.tiff -> unit_01.jpeg, unit_02.jpeg...;
+        // одна страница -> unit.jpeg
         QString name;
         if (pageCount > 1) {
             name = QString("%1_%2.%3")
@@ -245,11 +250,18 @@ MainWindow::MainWindow(QWidget *parent)
     save_button->setObjectName("saveButton");
     save_button->setFocusPolicy(Qt::NoFocus);
 
+    // Сохранить всё содержимое пейджера в выбранную папку —
+    // без повторного выбора файлов
+    auto* save_all_button = new QPushButton("Сохранить все...", this);
+    save_all_button->setObjectName("saveAllButton");
+    save_all_button->setFocusPolicy(Qt::NoFocus);
+
     auto* batch_button = new QPushButton("Пакетная конвертация", this);
     batch_button->setObjectName("batchButton");
     batch_button->setFocusPolicy(Qt::NoFocus);
 
     buttons_layout->addWidget(save_button);
+    buttons_layout->addWidget(save_all_button);
     buttons_layout->addWidget(batch_button);
 
     save_layout->addWidget(format_label);
@@ -266,6 +278,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     connect(open_button, &QPushButton::clicked, this, &MainWindow::OnOpenClicked);
     connect(save_button, &QPushButton::clicked, this, &MainWindow::OnSaveClicked);
+    connect(save_all_button, &QPushButton::clicked, this, &MainWindow::OnSaveAllClicked);
     connect(batch_button, &QPushButton::clicked, this, &MainWindow::OnBatchConvertClicked);
     connect(prev_button_, &QPushButton::clicked, this, &MainWindow::OnPrevClicked);
     connect(next_button_, &QPushButton::clicked, this, &MainWindow::OnNextClicked);
@@ -493,7 +506,9 @@ void MainWindow::OnSaveClicked()
     }
 
     QString format = GetSelectedFormat();
-    QString fileExt = (format == "JPEG") ? "jpg" : format.toLower();
+    // jpeg вместо jpg: госуслуги и часть госпабликов не принимают jfif,
+    // а .jpeg принимают везде. По содержимому это тот же формат
+    QString fileExt = (format == "JPEG") ? "jpeg" : format.toLower();
 
     QString filter = format + " (*." + fileExt + ")";
 
@@ -508,7 +523,8 @@ void MainWindow::OnSaveClicked()
         return;
     }
 
-    // Нормализация расширения: пустое — дописать; чужое — заменить
+    // Нормализация расширения: пустое — дописать; чужое — заменить.
+    // Знакомое JPEG-расширение (jpg/jpeg/jfif) оставляем как вписал пользователь
     QFileInfo fi(path);
     QString ext = fi.suffix().toLower();
     bool isJpegName = kJpegExts.contains(ext);
@@ -583,7 +599,8 @@ void MainWindow::OnSaveClicked()
                 }
                 QMessageBox::warning(this, "Результат", message);
             }
-            ResetState();
+            // Пейджер и превью сохраняем: пользователь может продолжить
+            // работу со следующими записями
             return;
         }
         // «Нет» — сохранить только открытую страницу (продолжение ниже)
@@ -598,13 +615,167 @@ void MainWindow::OnSaveClicked()
         return;
     }
 
-    // Различимый результат для QA: у многостраничного TIFF здесь сохранена
-    // ровно одна страница из многих, тест должен это видеть
+    // Различимый результат: у многостраничного TIFF здесь сохранена
+    // ровно одна страница из многих
     QString okMessage = (pages > 1)
                             ? "Изображение успешно сохранено (только открытая страница)\n" + path
                             : "Изображение успешно сохранено\n" + path;
     QMessageBox::information(this, "Успешно", okMessage);
-    ResetState();
+    // Без ResetState: пейджер и превью остаются, можно сохранять следующий файл
+}
+
+// Сохранение ВСЕГО содержимого пейджера в выбранную папку, в текущий формат.
+// Отличие от «Пакетной конвертации»: файлы не выбираются заново —
+// берутся те, что уже открыты
+void MainWindow::OnSaveAllClicked()
+{
+    if (entries_.isEmpty()) {
+        QMessageBox::warning(this, "Ошибка", "Сначала откройте изображения");
+        return;
+    }
+
+    QString outputDir = QFileDialog::getExistingDirectory(
+        this, "Выбрать папку для сохранения");
+    if (outputDir.isEmpty()) {
+        return;
+    }
+
+    QString format = GetSelectedFormat();
+    // Единообразно .jpeg на выходе (см. комментарий в OnSaveClicked)
+    QString fileExt = (format == "JPEG") ? "jpeg" : format.toLower();
+
+    // Уникальные исходники в порядке пейджера (записи страниц TIFF повторяются)
+    QStringList sources;
+    for (const PageEntry& e : std::as_const(entries_)) {
+        if (!sources.contains(e.path)) {
+            sources << e.path;
+        }
+    }
+
+    // Пары «исходник → база имени результата». Одинаковые basename из разных
+    // папок получают суффикс _2, _3..., чтобы не затирать друг друга
+    struct Item { QString source; QString base; int pages; };
+    QVector<Item> items;
+    QHash<QString, int> baseCount;
+    for (const QString& src : std::as_const(sources)) {
+        QFileInfo info(src);
+        QString base = info.completeBaseName();
+        const int seen = ++baseCount[base];
+        if (seen > 1) {
+            base += "_" + QString::number(seen);
+        }
+        items.push_back({src, base, CountPages(src)});
+    }
+
+    // Один вопрос о перезаписи на весь запуск, а не молчаливая порча
+    QStringList existing;
+    for (const Item& it : std::as_const(items)) {
+        int width = QString::number(it.pages).length();
+        if (it.pages > 1) {
+            for (int p = 0; p < it.pages; ++p) {
+                QString name = QString("%1/%2_%3.%4").arg(outputDir, it.base)
+                .arg(p + 1, width, 10, QLatin1Char('0')).arg(fileExt);
+                if (QFileInfo::exists(name)) {
+                    existing << name;
+                }
+            }
+        } else {
+            QString name = outputDir + "/" + it.base + "." + fileExt;
+            if (QFileInfo::exists(name)) {
+                existing << name;
+            }
+        }
+    }
+
+    bool overwrite = true;
+    if (!existing.isEmpty()) {
+        auto answer = QMessageBox::question(
+            this, "Файлы уже существуют",
+            QString("В выбранной папке уже есть %1 файлов с такими именами.\n"
+                    "Перезаписать их?")
+                .arg(QString::number(existing.size())),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::Yes);
+        if (answer == QMessageBox::No) {
+            return;
+        }
+        // Yes — overwrite остаётся true
+    }
+
+    // Общий прогресс по всем страницам всех файлов
+    int totalPages = 0;
+    for (const Item& it : std::as_const(items)) {
+        totalPages += it.pages;
+    }
+
+    QProgressDialog progress("Сохранение...", "Отмена", 0, totalPages, this);
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setObjectName("saveAllProgressDialog");
+    if (auto* cancelBtn = progress.findChild<QPushButton*>()) {
+        cancelBtn->setObjectName("saveAllCancelButton");
+    }
+
+    SaveResult totals;
+    int currentPage = 0;
+    bool canceled = false;
+
+    for (const Item& it : std::as_const(items)) {
+        if (progress.wasCanceled()) {
+            canceled = true;
+            break;
+        }
+
+        QFileInfo info(it.source);
+        QString sourceSuffix = info.suffix().toLower();
+
+        // Уже в целевом формате — пропуск. Сравниваем ТОЧНОЕ расширение:
+        // jfif и jpg должны реально пересохраниться в .jpeg, иначе пользователь
+        // не получит единообразных имён. Из пейджера файл не убираем —
+        // просто двигаем шкалу прогресса
+        bool sameFormat = (sourceSuffix == fileExt);
+        if (sameFormat) {
+            totals.skipped += it.pages;
+            currentPage += it.pages;
+            continue;
+        }
+
+        SaveResult r = SaveImageFile(
+            it.source, outputDir + "/" + it.base, format, fileExt,
+            [&](int page, int pageCount) {
+                progress.setLabelText(
+                    QString("Сохранение: %1 (страница %2 из %3)")
+                        .arg(info.fileName()).arg(page + 1).arg(pageCount));
+                progress.setValue(currentPage + page);
+                QCoreApplication::processEvents();
+                if (progress.wasCanceled()) {
+                    canceled = true;
+                }
+            },
+            overwrite);
+
+        currentPage += it.pages;
+        totals.saved += r.saved;
+        totals.skipped += r.skipped;
+        totals.failed << r.failed;
+    }
+
+    progress.setValue(progress.maximum());
+
+    QString message = QString("Сохранено: %1\nПропущено: %2\nОшибок: %3")
+                          .arg(totals.saved)
+                          .arg(totals.skipped)
+                          .arg(totals.failed.size());
+
+    if (canceled) {
+        message = QString("Отменено. Сохранено: %1").arg(totals.saved) +
+                  "\n" + message.mid(message.indexOf('\n') + 1);
+    }
+
+    if (!totals.failed.isEmpty()) {
+        message += "\n\nНе удалось сохранить:\n" + totals.failed.join("\n");
+    }
+
+    QMessageBox::information(this, "Результат", message);
 }
 
 void MainWindow::OnBatchConvertClicked()
@@ -622,7 +793,8 @@ void MainWindow::OnBatchConvertClicked()
     }
 
     QString targetFormat = GetSelectedFormat();
-    QString fileExt = (targetFormat == "JPEG") ? "jpg" : targetFormat.toLower();
+    // Единообразно .jpeg на выходе (см. комментарий в OnSaveClicked)
+    QString fileExt = (targetFormat == "JPEG") ? "jpeg" : targetFormat.toLower();
 
     // Сумма страниц всех файлов — честная шкала общего прогресса.
     // std::as_const: цикл по не-константному QStringList может «отцепить»
@@ -654,10 +826,11 @@ void MainWindow::OnBatchConvertClicked()
         QFileInfo info(sourcePaths[i]);
         QString sourceSuffix = info.suffix().toLower();
 
-        // Файл уже в целевом формате — пропуск, иначе исходник был бы перезаписан
-        bool sameFormat =
-            (targetFormat == "JPEG") ? kJpegExts.contains(sourceSuffix)
-                                     : (sourceSuffix == fileExt);
+        // Файл уже в целевом формате — пропуск, иначе исходник был бы перезаписан.
+        // Сравниваем точное расширение: jfif конвертируем в jpeg по требованию
+        // пользователя (госпаблики не принимают jfif), хотя по содержимому
+        // это тот же JPEG
+        bool sameFormat = (sourceSuffix == fileExt);
         if (sameFormat) {
             totals.skipped += pageCounts[i];
             currentPage += pageCounts[i];

@@ -41,6 +41,7 @@ protected:
     void keyPressEvent(QKeyEvent* event) override;
 
 private slots:
+    void OnSaveAllClicked();
     void OnOpenClicked();
     void OnSaveClicked();
     void OnBatchConvertClicked();
