@@ -1,4 +1,4 @@
-#include "mainwindow.h"
+ #include "mainwindow.h"
 #include "version.h"
 
 #include <QFileDialog>
@@ -28,6 +28,7 @@
 #include <QTimer>
 #include <functional>
 #include <algorithm>
+#include <QPainter>
 
 // QLabel с подавленным sizeHint: layout не учитывает размер картинки
 // при раздаче места. Растягивается только фактором stretch в addWidget(preview_, 1)
@@ -52,7 +53,7 @@ const QStringList kImageExts = {
 // Расширения, эквивалентные формату JPEG. Используется ТОЛЬКО для нормализации
 // имени при «Сохранить как»: если пользователь вписал photo.jpg — не задваиваем.
 // В проверках «уже в целевом формате» НЕ используется: jfif и jpg должны
-// реально пересохраняться в .jpeg (см. комментарий в OnBatchConvertClicked)
+// реально пересохраняться в .jpeg (см. комментарий в OnSaveAllClicked)
 const QStringList kJpegExts = { "jpg", "jpeg", "jfif" };
 
 bool IsTiff(const QString& suffix)
@@ -89,6 +90,20 @@ struct SaveResult {
 // overwrite   — true: перезаписывать (для «Сохранить как»/«Сохранить все»,
 //               где уже предупредили), false: пропускать существующие
 //               (для пакетного режима)
+
+QImage FlattenAlpha(const QImage& image, const QString& format)
+{
+    if (!image.hasAlphaChannel() || (format != "JPEG" && format != "BMP")) {
+        return image;
+    }
+    QImage flat(image.size(), QImage::Format_RGB888);
+    flat.fill(Qt::white);
+    QPainter p(&flat);
+    p.drawImage(0, 0, image);
+    p.end();
+    return flat;
+}
+
 SaveResult SaveImageFile(const QString& sourcePath, const QString& outputBase,
                          const QString& format, const QString& fileExt,
                          const std::function<void(int, int)>& onPage = {},
@@ -133,7 +148,7 @@ SaveResult SaveImageFile(const QString& sourcePath, const QString& outputBase,
             continue;
         }
 
-        if (image.save(name, format.toLatin1().constData())) {
+        if (FlattenAlpha(image, format).save(name, format.toLatin1().constData())) {
             ++result.saved;
         } else {
             result.failed << QFileInfo(name).fileName();
@@ -256,13 +271,8 @@ MainWindow::MainWindow(QWidget *parent)
     save_all_button->setObjectName("saveAllButton");
     save_all_button->setFocusPolicy(Qt::NoFocus);
 
-    auto* batch_button = new QPushButton("Пакетная конвертация", this);
-    batch_button->setObjectName("batchButton");
-    batch_button->setFocusPolicy(Qt::NoFocus);
-
     buttons_layout->addWidget(save_button);
     buttons_layout->addWidget(save_all_button);
-    buttons_layout->addWidget(batch_button);
 
     save_layout->addWidget(format_label);
     save_layout->addLayout(format_layout);
@@ -279,7 +289,6 @@ MainWindow::MainWindow(QWidget *parent)
     connect(open_button, &QPushButton::clicked, this, &MainWindow::OnOpenClicked);
     connect(save_button, &QPushButton::clicked, this, &MainWindow::OnSaveClicked);
     connect(save_all_button, &QPushButton::clicked, this, &MainWindow::OnSaveAllClicked);
-    connect(batch_button, &QPushButton::clicked, this, &MainWindow::OnBatchConvertClicked);
     connect(prev_button_, &QPushButton::clicked, this, &MainWindow::OnPrevClicked);
     connect(next_button_, &QPushButton::clicked, this, &MainWindow::OnNextClicked);
     setAcceptDrops(true);
@@ -607,7 +616,7 @@ void MainWindow::OnSaveClicked()
     }
 
     QGuiApplication::setOverrideCursor(Qt::WaitCursor);
-    bool ok = current_image_.save(path, format.toLatin1().constData());
+    bool ok = FlattenAlpha(current_image_, format).save(path, format.toLatin1().constData());
     QGuiApplication::restoreOverrideCursor();
 
     if (!ok) {
@@ -624,9 +633,7 @@ void MainWindow::OnSaveClicked()
     // Без ResetState: пейджер и превью остаются, можно сохранять следующий файл
 }
 
-// Сохранение ВСЕГО содержимого пейджера в выбранную папку, в текущий формат.
-// Отличие от «Пакетной конвертации»: файлы не выбираются заново —
-// берутся те, что уже открыты
+// Сохранение всех открытых файлов в выбранную папку, в выбранный формат
 void MainWindow::OnSaveAllClicked()
 {
     if (entries_.isEmpty()) {
@@ -778,105 +785,6 @@ void MainWindow::OnSaveAllClicked()
     QMessageBox::information(this, "Результат", message);
 }
 
-void MainWindow::OnBatchConvertClicked()
-{
-    QStringList sourcePaths = QFileDialog::getOpenFileNames(
-        this, "Выберите изображения", "", kImageFilter);
-    if (sourcePaths.isEmpty()) {
-        return;
-    }
-
-    QString outputDir = QFileDialog::getExistingDirectory(
-        this, "Выбрать папку для сохранения");
-    if (outputDir.isEmpty()) {
-        return;
-    }
-
-    QString targetFormat = GetSelectedFormat();
-    // Единообразно .jpeg на выходе (см. комментарий в OnSaveClicked)
-    QString fileExt = (targetFormat == "JPEG") ? "jpeg" : targetFormat.toLower();
-
-    // Сумма страниц всех файлов — честная шкала общего прогресса.
-    // std::as_const: цикл по не-константному QStringList может «отцепить»
-    // данные при неявном разделении — константность это исключает
-    int totalPages = 0;
-    QVector<int> pageCounts;
-    for (const QString& path : std::as_const(sourcePaths)) {
-        int pages = CountPages(path);
-        pageCounts.push_back(pages);
-        totalPages += pages;
-    }
-
-    QProgressDialog progress("Конвертация...", "Отмена", 0, totalPages, this);
-    progress.setWindowModality(Qt::WindowModal);
-    progress.setObjectName("batchProgressDialog");
-    if (auto* cancelBtn = progress.findChild<QPushButton*>()) {
-        cancelBtn->setObjectName("batchCancelButton");
-    }
-
-    SaveResult totals;
-    int currentPage = 0;
-    bool canceled = false;
-
-    for (int i = 0; i < sourcePaths.size() && !canceled; ++i) {
-        if (progress.wasCanceled()) {
-            break;
-        }
-
-        QFileInfo info(sourcePaths[i]);
-        QString sourceSuffix = info.suffix().toLower();
-
-        // Файл уже в целевом формате — пропуск, иначе исходник был бы перезаписан.
-        // Сравниваем точное расширение: jfif конвертируем в jpeg по требованию
-        // пользователя (госпаблики не принимают jfif), хотя по содержимому
-        // это тот же JPEG
-        bool sameFormat = (sourceSuffix == fileExt);
-        if (sameFormat) {
-            totals.skipped += pageCounts[i];
-            currentPage += pageCounts[i];
-            continue;
-        }
-
-        progress.setLabelText("Обработка: " + info.fileName());
-        QCoreApplication::processEvents();
-
-        QString outputBase = outputDir + "/" + info.completeBaseName();
-
-        SaveResult r = SaveImageFile(
-            sourcePaths[i], outputBase, targetFormat, fileExt,
-            [&](int page, int pageCount) {
-                progress.setLabelText(
-                    QString("Обработка: %1 (страница %2 из %3)")
-                        .arg(info.fileName()).arg(page + 1).arg(pageCount));
-                progress.setValue(currentPage + page);
-                QCoreApplication::processEvents();
-                if (progress.wasCanceled()) {
-                    canceled = true;
-                }
-            },
-            false /* существующие файлы не перезаписывать */);
-
-        currentPage += pageCounts[i];
-        totals.saved += r.saved;
-        totals.skipped += r.skipped;
-        totals.failed << r.failed;
-    }
-
-    progress.setValue(progress.maximum());
-
-    QString message = QString("Успешно конвертировано: %1\n"
-                              "Пропущено (уже в целевом формате или имя занято): %2\n"
-                              "Ошибок: %3")
-                          .arg(totals.saved)
-                          .arg(totals.skipped)
-                          .arg(totals.failed.size());
-
-    if (!totals.failed.isEmpty()) {
-        message += "\n\nНе удалось обработать:\n" + totals.failed.join("\n");
-    }
-
-    QMessageBox::information(this, "Результат", message);
-}
 
 void MainWindow::dragEnterEvent(QDragEnterEvent *event)
 {

@@ -44,7 +44,6 @@ private slots:
     void OnSaveAllClicked();
     void OnOpenClicked();
     void OnSaveClicked();
-    void OnBatchConvertClicked();
     void OnPrevClicked();
     void OnNextClicked();
 
