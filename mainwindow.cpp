@@ -1,4 +1,4 @@
- #include "mainwindow.h"
+#include "mainwindow.h"
 #include "version.h"
 
 #include <QFileDialog>
@@ -29,6 +29,8 @@
 #include <functional>
 #include <algorithm>
 #include <QPainter>
+#include <QInputDialog>
+#include <QLineEdit>
 
 // QLabel с подавленным sizeHint: layout не учитывает размер картинки
 // при раздаче места. Растягивается только фактором stretch в addWidget(preview_, 1)
@@ -74,6 +76,48 @@ int CountPages(const QString& path)
     return (n > 1) ? n : 1;
 }
 
+// Разбор спецификации страниц: "2", "1-5", "2,5,9", "1-3,7,10-12".
+// Возвращает 0-базированные номера (как у jumpToImage) или пустой список,
+// если спецификация невалидна. Пустые части ("1,,2") отсекаются сами:
+// toInt не распознаёт пустую строку, SkipEmptyParts не нужен
+QVector<int> ParsePageSpec(const QString& spec, int totalPages)
+{
+    QVector<int> result;
+
+    const QStringList parts = spec.split(',');
+    for (QString part : parts) {
+        part = part.trimmed();
+
+        if (part.contains('-')) {
+            const QStringList range = part.split('-');
+            if (range.size() != 2) {
+                return {};
+            }
+            bool okA = false, okB = false;
+            const int a = range[0].toInt(&okA);
+            const int b = range[1].toInt(&okB);
+            if (!okA || !okB || a < 1 || b > totalPages || a > b) {
+                return {};
+            }
+            for (int i = a; i <= b; ++i) {
+                result.push_back(i - 1);
+            }
+        } else {
+            bool ok = false;
+            const int n = part.toInt(&ok);
+            if (!ok || n < 1 || n > totalPages) {
+                return {};
+            }
+            result.push_back(n - 1);
+        }
+    }
+
+    // Порядок по возрастанию, без повторов: "3,1" даёт те же файлы, что "1,3"
+    std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
+
 // Итог сохранения одного исходного файла
 struct SaveResult {
     int saved = 0;
@@ -81,15 +125,16 @@ struct SaveResult {
     QStringList failed;
 };
 
-// Единая точка сохранения: одиночное изображение или все страницы TIFF.
-// sourcePath  — исходный файл
-// outputBase  — путь результата БЕЗ расширения (например "C:/out/unit")
-// format      — "JPEG" / "BMP" / "PNG"
-// fileExt     — расширение результата ("jpeg", "bmp", "png")
-// onPage      — callback прогресса onPage(page, pageCount)
-// overwrite   — true: перезаписывать (для «Сохранить как»/«Сохранить все»,
-//               где уже предупредили), false: пропускать существующие
-//               (для пакетного режима)
+// Единая точка сохранения: одиночное изображение или страницы TIFF.
+// sourcePath   — исходный файл
+// outputBase   — путь результата БЕЗ расширения (например "C:/out/unit")
+// format       — "JPEG" / "BMP" / "PNG"
+// fileExt      — расширение результата ("jpeg", "bmp", "png")
+// onPage       — callback прогресса onPage(page, pageCount)
+// overwrite    — true: перезаписывать (для «Сохранить как»/«Сохранить все»,
+//                где уже предупредили), false: пропускать существующие
+//                (для пакетного режима)
+// pagesToSave  — 0-базированные номера страниц; пустой список = все страницы
 
 QImage FlattenAlpha(const QImage& image, const QString& format)
 {
@@ -107,16 +152,32 @@ QImage FlattenAlpha(const QImage& image, const QString& format)
 SaveResult SaveImageFile(const QString& sourcePath, const QString& outputBase,
                          const QString& format, const QString& fileExt,
                          const std::function<void(int, int)>& onPage = {},
-                         bool overwrite = false)
+                         bool overwrite = false,
+                         const QVector<int>& pagesToSave = {})
 {
     SaveResult result;
     int pageCount = CountPages(sourcePath);
 
+    // Пустой список = все страницы: старые вызовы («Сохранить все»,
+    // пакетный режим) работают как раньше
+    QVector<int> pages = pagesToSave;
+    if (pages.isEmpty()) {
+        pages.reserve(pageCount);
+        for (int i = 0; i < pageCount; ++i) {
+            pages.push_back(i);
+        }
+    }
+
     QImageReader reader(sourcePath);
-    // Ширина номера: 2 цифры до 99 страниц, 3 — до 999 и т. д.
+    // Ширина номера — по ВСЕМУ файлу: страница 2 из 12 сохранится
+    // как _02, чтобы имена сортировались единообразно
     int width = QString::number(pageCount).length();
 
-    for (int page = 0; page < pageCount; ++page) {
+    for (int page : pages) {
+        if (page < 0 || page >= pageCount) {
+            continue; // защита от кривого списка — пропускаем, не падаем
+        }
+
         if (onPage) {
             onPage(page, pageCount);
         }
@@ -132,7 +193,7 @@ SaveResult SaveImageFile(const QString& sourcePath, const QString& outputBase,
         }
 
         // Именование: unit.tiff -> unit_01.jpeg, unit_02.jpeg...;
-        // одна страница -> unit.jpeg
+        // одна страница -> unit.jpeg. Номер совпадает с пейджером
         QString name;
         if (pageCount > 1) {
             name = QString("%1_%2.%3")
@@ -554,43 +615,88 @@ void MainWindow::OnSaveClicked()
     int pages = IsTiff(srcInfo.suffix()) ? CountPages(currentPath) : 1;
 
     if (pages > 1) {
-        // Мульти-arg: оба значения подставляются за один проход, и плейсхолдер
-        // %2 (имя файла) корректно заполняется в обоих местах текста
-        auto answer = QMessageBox::question(
-            this, "Многостраничный TIFF",
-            QString("Файл содержит %1 страниц.\n\n"
-                    "Да — сохранить все страницы (%2_01, %2_02, ...)\n"
-                    "Нет — только открытую страницу")
-                .arg(QString::number(pages), fi.completeBaseName()),
-            QMessageBox::Yes | QMessageBox::No,
-            QMessageBox::Yes);
+        // Мульти-arg: оба значения подставляются за один проход
+        QMessageBox box(this);
+        box.setWindowTitle("Многостраничный TIFF");
+        box.setText(QString("Файл содержит %1 страниц.\n\n"
+                            "«Все страницы» — сохранить все (%2_01, %2_02, ...)\n"
+                            "«Выбранные» — указать номера или диапазоны\n"
+                            "«Только открытую» — сохранить текущую страницу")
+                        .arg(QString::number(pages), fi.completeBaseName()));
+        QPushButton* btnAll  = box.addButton("Все страницы", QMessageBox::YesRole);
+        QPushButton* btnSel  = box.addButton("Выбранные...", QMessageBox::ActionRole);
+        QPushButton* btnCur  = box.addButton("Только открытую", QMessageBox::NoRole);
+        QPushButton* btnNone = box.addButton("Отмена", QMessageBox::RejectRole);
+        box.setDefaultButton(btnAll);
+        box.exec();
 
-        if (answer == QMessageBox::Yes) {
+        if (box.clickedButton() == btnNone) {
+            return;
+        }
+
+        QVector<int> pagesToSave; // 0-базированные, как у jumpToImage
+        bool saveSelected = false;
+
+        if (box.clickedButton() == btnAll) {
+            pagesToSave.reserve(pages);
+            for (int i = 0; i < pages; ++i) {
+                pagesToSave.push_back(i);
+            }
+            saveSelected = true;
+        } else if (box.clickedButton() == btnSel) {
+            // Цикл ввода: невалидная спецификация возвращает к полю,
+            // а не закрывает всё сохранение
+            while (true) {
+                bool ok = false;
+                const QString spec = QInputDialog::getText(
+                    this, "Выбор страниц",
+                    QString("Всего страниц: %1\n"
+                            "Номера и диапазоны через запятую, например: 1-3,7,10")
+                        .arg(QString::number(pages)),
+                    QLineEdit::Normal, "1", &ok);
+                if (!ok) {
+                    return; // отмена в поле ввода = отмена сохранения
+                }
+                pagesToSave = ParsePageSpec(spec, pages);
+                if (!pagesToSave.isEmpty()) {
+                    break;
+                }
+                QMessageBox::warning(this, "Ошибка",
+                                     "Не удалось разобрать список страниц.\n"
+                                     "Примеры: 2 | 1-5 | 2,5,9 | 1-3,7,10-12");
+            }
+            saveSelected = true;
+        }
+
+        if (saveSelected) {
             QString outputBase = fi.absolutePath() + "/" + fi.completeBaseName();
 
-            QProgressDialog progress("Сохранение страниц...", "Отмена", 0, pages, this);
+            QProgressDialog progress("Сохранение страниц...", "Отмена",
+                                     0, pagesToSave.size(), this);
             progress.setWindowModality(Qt::WindowModal);
             progress.setObjectName("savePagesProgressDialog");
-            // Имя кнопке нужно для UI-автоматизации: QA обращается к ней
-            // по objectName, а не ищет по тексту «Отмена»
+            // Имя для UI-автоматизации: QA будет обращаться к кнопке
+            // по objectName, а не искать по тексту «Отмена»
             if (auto* cancelBtn = progress.findChild<QPushButton*>()) {
                 cancelBtn->setObjectName("savePagesCancelButton");
             }
 
             bool canceled = false;
+            int seq = 0; // позиция в списке выбранных — для шкалы прогресса
             SaveResult r = SaveImageFile(
                 currentPath, outputBase, format, fileExt,
                 [&](int page, int pageCount) {
                     progress.setLabelText(
                         QString("Сохранение: страница %1 из %2")
                             .arg(page + 1).arg(pageCount));
-                    progress.setValue(page);
+                    progress.setValue(seq++);
                     QCoreApplication::processEvents(); // не даём UI зависнуть
                     if (progress.wasCanceled()) {
                         canceled = true;
                     }
                 },
-                true /* перезапись: предупреждение уже было в диалоге сохранения */);
+                true /* перезапись: предупреждение уже было в диалоге сохранения */,
+                pagesToSave);
 
             progress.setValue(progress.maximum());
 
@@ -609,10 +715,10 @@ void MainWindow::OnSaveClicked()
                 QMessageBox::warning(this, "Результат", message);
             }
             // Пейджер и превью сохраняем: пользователь может продолжить
-            // работу со следующими записями
+            // работу со следующей записью
             return;
         }
-        // «Нет» — сохранить только открытую страницу (продолжение ниже)
+        // «Только открытую» — сохранение продолжается старым кодом ниже
     }
 
     QGuiApplication::setOverrideCursor(Qt::WaitCursor);
@@ -784,7 +890,6 @@ void MainWindow::OnSaveAllClicked()
 
     QMessageBox::information(this, "Результат", message);
 }
-
 
 void MainWindow::dragEnterEvent(QDragEnterEvent *event)
 {
