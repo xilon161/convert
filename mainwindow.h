@@ -33,8 +33,6 @@ protected:
     // за это отвечает eventFilter на label'е. Оставлен для симметрии с базой
     void dragEnterEvent(QDragEnterEvent *event) override;
     void dropEvent(QDropEvent *event) override;
-    // Перехват QEvent::Resize у превью: layout может доуточнять геометрию
-    // label'а ПОСЛЕ resizeEvent окна (модальные диалоги, первый показ)
     bool eventFilter(QObject* watched, QEvent* event) override;
     // Стрелки клавиатуры — листание пейджера. Все кнопки окна с Qt::NoFocus,
     // поэтому клавиши доходят сюда, не перехватываясь виджетами

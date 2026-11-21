@@ -125,12 +125,15 @@ struct SaveResult {
     QStringList failed;
 };
 
+// Callback прогресса: возвращает false — прекратить сохранение (отмена)
+using PageCallback = std::function<bool(int, int)>;
+
 // Единая точка сохранения: одиночное изображение или страницы TIFF.
 // sourcePath   — исходный файл
 // outputBase   — путь результата БЕЗ расширения (например "C:/out/unit")
 // format       — "JPEG" / "BMP" / "PNG"
 // fileExt      — расширение результата ("jpeg", "bmp", "png")
-// onPage       — callback прогресса onPage(page, pageCount)
+// onPage       — callback прогресса onPage(page, pageCount); false = прервать
 // overwrite    — true: перезаписывать (для «Сохранить как»/«Сохранить все»,
 //                где уже предупредили), false: пропускать существующие
 //                (для пакетного режима)
@@ -151,7 +154,7 @@ QImage FlattenAlpha(const QImage& image, const QString& format)
 
 SaveResult SaveImageFile(const QString& sourcePath, const QString& outputBase,
                          const QString& format, const QString& fileExt,
-                         const std::function<void(int, int)>& onPage = {},
+                         const PageCallback& onPage = {},
                          bool overwrite = false,
                          const QVector<int>& pagesToSave = {})
 {
@@ -178,8 +181,8 @@ SaveResult SaveImageFile(const QString& sourcePath, const QString& outputBase,
             continue; // защита от кривого списка — пропускаем, не падаем
         }
 
-        if (onPage) {
-            onPage(page, pageCount);
+        if (onPage && !onPage(page, pageCount)) {
+            break; // пользователь отменил — прекращаем сохранение этого файла
         }
 
         if (pageCount > 1) {
@@ -663,7 +666,7 @@ void MainWindow::OnSaveClicked()
                 }
                 QMessageBox::warning(this, "Ошибка",
                                      "Не удалось разобрать список страниц.\n"
-                                     "Примеры: 2 | 1-5 | 2,5,9 | 1-3,7,10-12");
+                                     "Примеры: 2 или 1-5 или 2,5,9 или 1-3,7,10-12");
             }
             saveSelected = true;
         }
@@ -685,7 +688,7 @@ void MainWindow::OnSaveClicked()
             int seq = 0; // позиция в списке выбранных — для шкалы прогресса
             SaveResult r = SaveImageFile(
                 currentPath, outputBase, format, fileExt,
-                [&](int page, int pageCount) {
+                [&](int page, int pageCount) -> bool {
                     progress.setLabelText(
                         QString("Сохранение: страница %1 из %2")
                             .arg(page + 1).arg(pageCount));
@@ -693,7 +696,9 @@ void MainWindow::OnSaveClicked()
                     QCoreApplication::processEvents(); // не даём UI зависнуть
                     if (progress.wasCanceled()) {
                         canceled = true;
+                        return false; // прервать сохранение
                     }
+                    return true;
                 },
                 true /* перезапись: предупреждение уже было в диалоге сохранения */,
                 pagesToSave);
@@ -854,7 +859,7 @@ void MainWindow::OnSaveAllClicked()
 
         SaveResult r = SaveImageFile(
             it.source, outputDir + "/" + it.base, format, fileExt,
-            [&](int page, int pageCount) {
+            [&](int page, int pageCount) -> bool {
                 progress.setLabelText(
                     QString("Сохранение: %1 (страница %2 из %3)")
                         .arg(info.fileName()).arg(page + 1).arg(pageCount));
@@ -862,7 +867,9 @@ void MainWindow::OnSaveAllClicked()
                 QCoreApplication::processEvents();
                 if (progress.wasCanceled()) {
                     canceled = true;
+                    return false; // прервать сохранение
                 }
+                return true;
             },
             overwrite);
 
