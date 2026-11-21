@@ -3,12 +3,12 @@
 
 // Единственная точка правды: строка с номером версии.
 // Используется и в ресурсах (.rc), и в заголовке окна
-#define APP_VERSION_STR             "0.4.0-beta"
+#define APP_VERSION_STR             "0.4.1-beta"
 
-#define VER_FILEVERSION             0,4,0,0
-#define VER_FILEVERSION_STR         "0.4.0.0\0"
-#define VER_PRODUCTVERSION          0,4,0,0
-#define VER_PRODUCTVERSION_STR      "0.4.0-beta\0"
+#define VER_FILEVERSION             0,4,1,0
+#define VER_FILEVERSION_STR         "0.4.1.0\0"
+#define VER_PRODUCTVERSION          0,4,1,0
+#define VER_PRODUCTVERSION_STR      "0.4.1-beta\0"
 
 #define VER_COMPANYNAME_STR         "xilon"
 #define VER_FILEDESCRIPTION_STR     "Image Converter"
