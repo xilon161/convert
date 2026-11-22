@@ -1,3 +1,15 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <gdiplus.h>
+#include <memory>
+#include <cwchar>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "gdiplus.lib")
+#endif
+
 #include "mainwindow.h"
 #include "version.h"
 
@@ -221,6 +233,212 @@ SaveResult SaveImageFile(const QString& sourcePath, const QString& outputBase,
     return result;
 }
 
+// --- Многостраничный TIFF ------------------------------------------------
+//
+// QImageWriter для TIFF страницы НЕ дописывает: каждый write() открывает
+// файл заново в режиме "w" и затирает прежнее содержимое. Многостраничный
+// TIFF на Windows пишем через GDI+:
+//   первая страница — Save(MultiFrame), далее SaveAdd(FrameDimensionPage),
+//   финал — SaveAdd(Flush). Сжатие LZW, иначе несжатый скан — сотни МБ.
+//
+// ВАЖНО про заголовки GDI+: в этом SDK константы Encoder*, EncoderValue*
+// объявлены ВНУТРИ namespace Gdiplus — обращение к ним без префикса
+// не компилируется (C2065). PixelFormat24bppRGB наоборот — макрос
+// из gdipluspixelformats.h, с префиксом Gdiplus:: не компилируется
+// (C2059/C2062). Поэтому у каждого имени свой правильный вид.
+
+ULONG_PTR gdiplusToken = 0;
+
+bool EnsureGdiplus()
+{
+    if (gdiplusToken != 0) {
+        return true;
+    }
+    Gdiplus::GdiplusStartupInput input;
+    return Gdiplus::GdiplusStartup(&gdiplusToken, &input, nullptr) == Gdiplus::Ok;
+}
+
+// CLSID TIFF-энкодера ищем по MIME-типу — не по индексу в списке энкодеров
+int GetTiffEncoderClsid(CLSID* clsid)
+{
+    UINT num = 0, size = 0;
+    if (Gdiplus::GetImageEncodersSize(&num, &size) != Gdiplus::Ok || size == 0) {
+        return -1;
+    }
+    QByteArray buf(int(size), 0);
+    auto* encoders = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+    if (Gdiplus::GetImageEncoders(num, size, encoders) != Gdiplus::Ok) {
+        return -1;
+    }
+    for (UINT i = 0; i < num; ++i) {
+        if (wcscmp(encoders[i].MimeType, L"image/tiff") == 0) {
+            *clsid = encoders[i].Clsid;
+            return int(i);
+        }
+    }
+    return -1;
+}
+
+// Палитра 256 оттенков серого для 8-битных страниц. ColorPalette —
+// структура переменной длины: память под 256 входов выделяем вручную.
+// PixelFormat8bppGray энкодер GDI+ ненадёжен (может молча конвертнуть
+// в 24bpp), поэтому 8 бит пишем как 8bppIndexed с серой палитрой —
+// энкодер сохраняет его как есть.
+// ARGB напрямую не используем: в некоторых SDK имя глобально не объявлено.
+// Цвет считаем вручную — DWORD формата 0xAARRGGBB (alpha, red, green, blue),
+// для серого красный=зелёный=синий=номеру оттенка
+std::unique_ptr<Gdiplus::ColorPalette, void(*)(Gdiplus::ColorPalette*)>
+MakeGrayPalette()
+{
+    const size_t bytes =
+        sizeof(Gdiplus::ColorPalette) + 255 * sizeof(UINT);
+    auto* pal = static_cast<Gdiplus::ColorPalette*>(::operator new(bytes));
+    pal->Count = 256;
+    pal->Flags = 0;
+    for (UINT i = 0; i < 256; ++i) {
+        pal->Entries[i] = (UINT(0xFF) << 24) | (i << 16) | (i << 8) | i;
+    }
+    return {pal, [](Gdiplus::ColorPalette* p) { ::operator delete(p); }};
+}
+
+// Итог пересборки TIFF
+struct TiffSaveResult {
+    int saved = 0;
+    int failed = 0;
+    bool canceled = false;
+};
+
+// Пишет страницы sourcePath с номерами keepPages в outPath.
+// keepPages — 0-базированные номера по возрастанию.
+// onPage(step, count) — callback прогресса; false = отмена.
+// Страницы читаются по одной: в памяти одновременно не больше одной
+// страницы плюс буфер первой (нужен Bitmap'у до финала записи).
+// Серые страницы пишутся 8 битами (как у исходных сканов),
+// цветные — 24 битами; TIFF разрешает разные форматы на страницах
+bool WriteTiffPages(const QString& sourcePath, const QString& outPath,
+                    const QVector<int>& keepPages,
+                    const PageCallback& onPage,
+                    TiffSaveResult* result)
+{
+    *result = {};
+
+    if (keepPages.isEmpty()) {
+        return false;
+    }
+    if (!EnsureGdiplus()) {
+        result->failed = keepPages.size();
+        return false;
+    }
+    CLSID clsid;
+    if (GetTiffEncoderClsid(&clsid) < 0) {
+        result->failed = keepPages.size();
+        return false;
+    }
+
+    const std::wstring wpath = outPath.toStdWString();
+    QImageReader reader(sourcePath);
+
+    // Параметры энкодера: сжатие LZW + SaveFlag. Значение флага меняется
+    // по ходу записи: MultiFrame -> FrameDimensionPage -> Flush.
+    // ep хранит УКАЗАТЕЛЬ на flag, значение читается при каждом вызове.
+    // compression без const: Parameter.Value ожидает void*, а не const ULONG*
+    ULONG flag = 0;
+    ULONG compression = Gdiplus::EncoderValueCompressionLZW;
+    Gdiplus::EncoderParameters ep;
+    ep.Count = 2;
+    ep.Parameter[0].Guid = Gdiplus::EncoderSaveFlag;
+    ep.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+    ep.Parameter[0].NumberOfValues = 1;
+    ep.Parameter[0].Value = &flag;
+    ep.Parameter[1].Guid = Gdiplus::EncoderCompression;
+    ep.Parameter[1].Type = Gdiplus::EncoderParameterValueTypeLong;
+    ep.Parameter[1].NumberOfValues = 1;
+    ep.Parameter[1].Value = &compression;
+
+    // SaveAdd привязан к тому же Image, который делал Save: объект первой
+    // страницы должен жить до конца записи. Bitmap-обёртка НЕ владеет
+    // пикселями, поэтому буфер firstPage держим живым до финала
+    QImage firstPage;
+    std::unique_ptr<Gdiplus::Bitmap> master;
+    bool savedFirst = false;
+    auto palette = MakeGrayPalette();
+
+    for (int step = 0; step < keepPages.size(); ++step) {
+        const int page = keepPages[step];
+        if (onPage && !onPage(step, keepPages.size())) {
+            result->canceled = true;
+            break;
+        }
+
+        reader.jumpToImage(page);
+        const QImage pageImg = reader.read();
+        if (pageImg.isNull()) {
+            ++result->failed;
+            continue;
+        }
+
+        // allGray() честно проверяет все пиксели: если в «цветной»
+        // странице каналы равны, она тоже пойдёт в 8 бит.
+        // Формат_Grayscale8 — 1 байт на пиксель, строки выровнены
+        // по 4 байта — требование GDI+ соблюдено
+        const bool gray = pageImg.allGray();
+        const QImage prep = gray
+                                ? pageImg.convertToFormat(QImage::Format_Grayscale8)
+                                : pageImg.convertToFormat(QImage::Format_BGR888);
+
+        // 24bpp у GDI+ — порядок байт B,G,R: это ровно QImage::Format_BGR888.
+        // 8 бит — PixelFormat8bppIndexed + серая палитра (см. MakeGrayPalette)
+        if (!master) {
+            firstPage = prep;
+            master.reset(new Gdiplus::Bitmap(
+                firstPage.width(), firstPage.height(), firstPage.bytesPerLine(),
+                gray ? PixelFormat8bppIndexed : PixelFormat24bppRGB,
+                reinterpret_cast<BYTE*>(firstPage.bits())));
+            if (gray) {
+                master->SetPalette(palette.get());
+            }
+            flag = Gdiplus::EncoderValueMultiFrame;
+            if (master->Save(wpath.c_str(), &clsid, &ep) == Gdiplus::Ok) {
+                savedFirst = true;
+                ++result->saved;
+            } else {
+                ++result->failed;
+                master.reset();
+                firstPage = QImage();
+                break; // первая страница не записалась — дальше нет смысла
+            }
+        } else {
+            // Без const: у константного QImage bits() даёт const uchar*,
+            // а GDI+ нужен мутабельный BYTE* — иначе C2440
+            QImage page8or24 = prep;
+            Gdiplus::Bitmap bmp(page8or24.width(), page8or24.height(),
+                                page8or24.bytesPerLine(),
+                                gray ? PixelFormat8bppIndexed : PixelFormat24bppRGB,
+                                reinterpret_cast<BYTE*>(page8or24.bits()));
+            if (gray) {
+                bmp.SetPalette(palette.get());
+            }
+            flag = Gdiplus::EncoderValueFrameDimensionPage;
+            if (master->SaveAdd(&bmp, &ep) == Gdiplus::Ok) {
+                ++result->saved;
+            } else {
+                ++result->failed;
+            }
+        }
+    }
+
+    // Flush обязателен: без него TIFF не финализируется. Выполняем и при
+    // отмене — частичный файл остаётся валидным TIFF с записанными страницами
+    if (master && savedFirst) {
+        flag = Gdiplus::EncoderValueFlush;
+        master->SaveAdd(&ep);
+    }
+    // Порядок освобождения важен: сначала Bitmap, затем его буфер
+    master.reset();
+    firstPage = QImage();
+    return !result->canceled && result->failed == 0;
+}
+
 } // namespace
 
 MainWindow::MainWindow(QWidget *parent)
@@ -335,8 +553,14 @@ MainWindow::MainWindow(QWidget *parent)
     save_all_button->setObjectName("saveAllButton");
     save_all_button->setFocusPolicy(Qt::NoFocus);
 
+    // Удаление страниц TIFF: пересборка в НОВЫЙ файл, оригинал не трогаем
+    auto* delete_button = new QPushButton("Удалить страницы...", this);
+    delete_button->setObjectName("deletePagesButton");
+    delete_button->setFocusPolicy(Qt::NoFocus);
+
     buttons_layout->addWidget(save_button);
     buttons_layout->addWidget(save_all_button);
+    buttons_layout->addWidget(delete_button);
 
     save_layout->addWidget(format_label);
     save_layout->addLayout(format_layout);
@@ -353,12 +577,20 @@ MainWindow::MainWindow(QWidget *parent)
     connect(open_button, &QPushButton::clicked, this, &MainWindow::OnOpenClicked);
     connect(save_button, &QPushButton::clicked, this, &MainWindow::OnSaveClicked);
     connect(save_all_button, &QPushButton::clicked, this, &MainWindow::OnSaveAllClicked);
+    connect(delete_button, &QPushButton::clicked, this, &MainWindow::OnDeletePages);
     connect(prev_button_, &QPushButton::clicked, this, &MainWindow::OnPrevClicked);
     connect(next_button_, &QPushButton::clicked, this, &MainWindow::OnNextClicked);
     setAcceptDrops(true);
 }
 
-MainWindow::~MainWindow() {}
+// Освобождаем GDI+, если за сессию он понадобился (удаление страниц TIFF)
+MainWindow::~MainWindow()
+{
+    if (gdiplusToken != 0) {
+        Gdiplus::GdiplusShutdown(gdiplusToken);
+        gdiplusToken = 0;
+    }
+}
 
 QString MainWindow::GetSelectedFormat() const
 {
@@ -931,5 +1163,136 @@ void MainWindow::dropEvent(QDropEvent *event)
         QMessageBox::information(this, "Открыто",
                                  QString("Выбрано страниц: %1.\n"
                                          "Листайте кнопками ◀ ▶ или стрелками ← →.").arg(entries_.size()));
+    }
+}
+
+// Удаление страниц многостраничного TIFF: пересборка в НОВЫЙ файл,
+// оригинал не изменяется. Кодировка результата — LZW через GDI+:
+// QImageWriter TIFF-страницы не дописывает (каждый write() пересоздаёт файл)
+void MainWindow::OnDeletePages()
+{
+    const QString currentPath = CurrentPath();
+    if (currentPath.isEmpty()) {
+        QMessageBox::information(this, "Нет файла", "Сначала откройте файл TIFF.");
+        return;
+    }
+    if (!IsTiff(QFileInfo(currentPath).suffix())) {
+        QMessageBox::information(this, "Не TIFF",
+                                 "Удаление страниц работает только с файлами TIFF.");
+        return;
+    }
+
+    QImageReader reader(currentPath);
+    const int total = reader.imageCount();
+    if (total <= 1) {
+        QMessageBox::information(this, "Не многостраничный",
+                                 "В файле нет нескольких страниц — удалять нечего.");
+        return;
+    }
+
+    // Цикл ввода: невалидная спецификация возвращает к полю,
+    // «удалить все» — тоже, но с отдельным сообщением
+    QVector<int> toDelete;
+    while (true) {
+        bool ok = false;
+        const QString spec = QInputDialog::getText(
+            this, "Удаление страниц",
+            QString("Файл: %1\nВсего страниц: %2\n\n"
+                    "Какие страницы удалить?\n"
+                    "Номера и диапазоны через запятую, например: 2,5,9 или 1-3\n"
+                    "(нумерация с 1, как в пейджере)")
+                .arg(QFileInfo(currentPath).fileName()).arg(QString::number(total)),
+            QLineEdit::Normal, QString(), &ok);
+        if (!ok || spec.trimmed().isEmpty()) {
+            return; // отмена в поле ввода = отмена операции
+        }
+        toDelete = ParsePageSpec(spec, total);
+        if (toDelete.isEmpty()) {
+            QMessageBox::warning(this, "Ошибка",
+                                 "Не удалось разобрать список страниц.\n"
+                                 "Примеры: 2 или 1-5 или 2,5,9 или 1-3,7,10-12");
+            continue;
+        }
+        if (toDelete.size() >= total) {
+            QMessageBox::information(this, "Все страницы",
+                                     "Нельзя удалить все страницы — файл не может стать пустым.");
+            continue;
+        }
+        break;
+    }
+
+    // Страницы к сохранению: все, кроме удаляемых, по возрастанию
+    QVector<int> keepPages;
+    keepPages.reserve(total - toDelete.size());
+    for (int i = 0; i < total; ++i) {
+        if (!toDelete.contains(i)) {
+            keepPages.push_back(i);
+        }
+    }
+
+    // Результат — в новый файл, предложенный пользователем
+    const QFileInfo srcInfo(currentPath);
+    QString outPath = QFileDialog::getSaveFileName(
+        this, "Куда сохранить результат",
+        srcInfo.absolutePath() + "/" + srcInfo.completeBaseName() + "_edited.tiff",
+        "TIFF (*.tif *.tiff)");
+    if (outPath.isEmpty()) {
+        return;
+    }
+    // Нормализация расширения: пустое — дописать; чужое — заменить на tiff
+    QFileInfo outInfo(outPath);
+    const QString outExt = outInfo.suffix().toLower();
+    if (outExt.isEmpty()) {
+        outPath += ".tiff";
+    } else if (!IsTiff(outExt)) {
+        outPath.chop(outExt.length());
+        outPath += "tiff";
+    }
+    if (QFileInfo::exists(outPath)) {
+        if (QMessageBox::question(this, "Файл существует",
+                                  QString("Перезаписать «%1»?").arg(QFileInfo(outPath).fileName()))
+            != QMessageBox::Yes) {
+            return;
+        }
+    }
+
+    QProgressDialog progress("Пересборка TIFF...", "Отмена", 0, keepPages.size(), this);
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setMinimumDuration(400);
+    progress.setObjectName("deletePagesProgressDialog");
+    if (auto* cancelBtn = progress.findChild<QPushButton*>()) {
+        cancelBtn->setObjectName("deletePagesCancelButton");
+    }
+
+    int seq = 0; // позиция в списке сохраняемых — для шкалы прогресса
+    TiffSaveResult r;
+    WriteTiffPages(currentPath, outPath, keepPages,
+                   [&](int step, int count) -> bool {
+                       progress.setLabelText(
+                           QString("Пересборка: страница %1 из %2").arg(step + 1).arg(count));
+                       progress.setValue(seq++);
+                       QCoreApplication::processEvents(); // не даём UI зависнуть
+                       return !progress.wasCanceled();
+                   },
+                   &r);
+    progress.setValue(progress.maximum());
+    progress.close();
+
+    if (r.canceled) {
+        QMessageBox::warning(this, "Отменено",
+                             QString("Сохранено страниц: %1 из %2.\n"
+                                     "Частичный файл «%3» валиден, но в нём не все страницы.\n"
+                                     "Оригинал не изменён.")
+                                 .arg(r.saved).arg(keepPages.size()).arg(QFileInfo(outPath).fileName()));
+        return;
+    }
+    if (r.failed == 0) {
+        QMessageBox::information(this, "Готово",
+                                 QString("Удалено страниц: %1. Осталось: %2.\nФайл: %3")
+                                     .arg(toDelete.size()).arg(r.saved).arg(outPath));
+    } else {
+        QMessageBox::warning(this, "Готово с ошибками",
+                             QString("Удалено страниц: %1. Осталось: %2. Ошибок: %3.")
+                                 .arg(toDelete.size()).arg(r.saved).arg(r.failed));
     }
 }

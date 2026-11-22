@@ -39,6 +39,7 @@ protected:
     void keyPressEvent(QKeyEvent* event) override;
 
 private slots:
+    void OnDeletePages();
     void OnSaveAllClicked();
     void OnOpenClicked();
     void OnSaveClicked();
