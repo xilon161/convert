@@ -306,37 +306,44 @@ struct TiffSaveResult {
     int saved = 0;
     int failed = 0;
     bool canceled = false;
+    QStringList failedNames; // файлы/страницы, которые записать не удалось
 };
 
-// Пишет страницы sourcePath с номерами keepPages в outPath.
-// keepPages — 0-базированные номера по возрастанию.
+// Источник одной страницы: файл + номер страницы внутри него.
+// Склейка собирает список таких источников; удаление страниц —
+// тот же список, но все записи из одного файла
+struct PageSource {
+    QString path;
+    int page = 0;
+};
+
+// Пишет страницы из списка источников sources в outPath.
+// sources — пары (файл, 0-базированный номер страницы), порядок как задан.
 // onPage(step, count) — callback прогресса; false = отмена.
-// Страницы читаются по одной: в памяти одновременно не больше одной
-// страницы плюс буфер первой (нужен Bitmap'у до финала записи).
+// Служит и удалению страниц (все записи из одного файла),
+// и склейке (записи из многих файлов в порядке выбора).
 // Серые страницы пишутся 8 битами (как у исходных сканов),
 // цветные — 24 битами; TIFF разрешает разные форматы на страницах
-bool WriteTiffPages(const QString& sourcePath, const QString& outPath,
-                    const QVector<int>& keepPages,
+bool WriteTiffPages(const QVector<PageSource>& sources, const QString& outPath,
                     const PageCallback& onPage,
                     TiffSaveResult* result)
 {
     *result = {};
 
-    if (keepPages.isEmpty()) {
+    if (sources.isEmpty()) {
         return false;
     }
     if (!EnsureGdiplus()) {
-        result->failed = keepPages.size();
+        result->failed = sources.size();
         return false;
     }
     CLSID clsid;
     if (GetTiffEncoderClsid(&clsid) < 0) {
-        result->failed = keepPages.size();
+        result->failed = sources.size();
         return false;
     }
 
     const std::wstring wpath = outPath.toStdWString();
-    QImageReader reader(sourcePath);
 
     // Параметры энкодера: сжатие LZW + SaveFlag. Значение флага меняется
     // по ходу записи: MultiFrame -> FrameDimensionPage -> Flush.
@@ -363,23 +370,44 @@ bool WriteTiffPages(const QString& sourcePath, const QString& outPath,
     bool savedFirst = false;
     auto palette = MakeGrayPalette();
 
-    for (int step = 0; step < keepPages.size(); ++step) {
-        const int page = keepPages[step];
-        if (onPage && !onPage(step, keepPages.size())) {
+    // Читаем источники по одному. При смене файла — пересоздаём reader
+    // и считаем страницы файла заново
+    QImageReader reader;
+    int pageCount = 1;
+
+    for (int step = 0; step < sources.size(); ++step) {
+        const PageSource& src = sources[step];
+        if (onPage && !onPage(step, sources.size())) {
             result->canceled = true;
             break;
         }
 
-        reader.jumpToImage(page);
+        if (reader.fileName() != src.path) {
+            reader.setFileName(src.path);
+            pageCount = CountPages(src.path);
+        }
+
+        if (src.page < 0 || src.page >= pageCount) {
+            // защита от кривого списка — пропускаем, не падаем
+            ++result->failed;
+            result->failedNames << QFileInfo(src.path).fileName()
+                                       + QString(" (страница %1)").arg(src.page + 1);
+            continue;
+        }
+        if (pageCount > 1) {
+            reader.jumpToImage(src.page);
+        }
         const QImage pageImg = reader.read();
         if (pageImg.isNull()) {
             ++result->failed;
+            result->failedNames << QFileInfo(src.path).fileName()
+                                       + QString(" (страница %1)").arg(src.page + 1);
             continue;
         }
 
         // allGray() честно проверяет все пиксели: если в «цветной»
         // странице каналы равны, она тоже пойдёт в 8 бит.
-        // Формат_Grayscale8 — 1 байт на пиксель, строки выровнены
+        // Format_Grayscale8 — 1 байт на пиксель, строки выровнены
         // по 4 байта — требование GDI+ соблюдено
         const bool gray = pageImg.allGray();
         const QImage prep = gray
@@ -558,9 +586,15 @@ MainWindow::MainWindow(QWidget *parent)
     delete_button->setObjectName("deletePagesButton");
     delete_button->setFocusPolicy(Qt::NoFocus);
 
+    // Склейка нескольких файлов в один многостраничный TIFF
+    auto* merge_button = new QPushButton("Склеить в TIFF...", this);
+    merge_button->setObjectName("mergeTiffButton");
+    merge_button->setFocusPolicy(Qt::NoFocus);
+
     buttons_layout->addWidget(save_button);
     buttons_layout->addWidget(save_all_button);
     buttons_layout->addWidget(delete_button);
+    buttons_layout->addWidget(merge_button);
 
     save_layout->addWidget(format_label);
     save_layout->addLayout(format_layout);
@@ -578,12 +612,13 @@ MainWindow::MainWindow(QWidget *parent)
     connect(save_button, &QPushButton::clicked, this, &MainWindow::OnSaveClicked);
     connect(save_all_button, &QPushButton::clicked, this, &MainWindow::OnSaveAllClicked);
     connect(delete_button, &QPushButton::clicked, this, &MainWindow::OnDeletePages);
+    connect(merge_button, &QPushButton::clicked, this, &MainWindow::OnMergeTiff);
     connect(prev_button_, &QPushButton::clicked, this, &MainWindow::OnPrevClicked);
     connect(next_button_, &QPushButton::clicked, this, &MainWindow::OnNextClicked);
     setAcceptDrops(true);
 }
 
-// Освобождаем GDI+, если за сессию он понадобился (удаление страниц TIFF)
+// Освобождаем GDI+, если за сессию он понадобился (удаление/склейка страниц TIFF)
 MainWindow::~MainWindow()
 {
     if (gdiplusToken != 0) {
@@ -1256,6 +1291,13 @@ void MainWindow::OnDeletePages()
         }
     }
 
+    // Источники для писателя: все страницы к сохранению из текущего файла
+    QVector<PageSource> sources;
+    sources.reserve(keepPages.size());
+    for (int p : keepPages) {
+        sources.push_back({currentPath, p});
+    }
+
     QProgressDialog progress("Пересборка TIFF...", "Отмена", 0, keepPages.size(), this);
     progress.setWindowModality(Qt::WindowModal);
     progress.setMinimumDuration(400);
@@ -1266,7 +1308,7 @@ void MainWindow::OnDeletePages()
 
     int seq = 0; // позиция в списке сохраняемых — для шкалы прогресса
     TiffSaveResult r;
-    WriteTiffPages(currentPath, outPath, keepPages,
+    WriteTiffPages(sources, outPath,
                    [&](int step, int count) -> bool {
                        progress.setLabelText(
                            QString("Пересборка: страница %1 из %2").arg(step + 1).arg(count));
@@ -1294,5 +1336,164 @@ void MainWindow::OnDeletePages()
         QMessageBox::warning(this, "Готово с ошибками",
                              QString("Удалено страниц: %1. Осталось: %2. Ошибок: %3.")
                                  .arg(toDelete.size()).arg(r.saved).arg(r.failed));
+    }
+}
+
+// Склейка нескольких файлов в один многостраничный TIFF.
+// Порядок страниц = порядок выбора файлов; в каждом многостраничном
+// файле пользователь выбирает страницы (все / список / пропустить)
+void MainWindow::OnMergeTiff()
+{
+    const QStringList paths = QFileDialog::getOpenFileNames(
+        this, "Выберите файлы для склейки (порядок выбора = порядок страниц)",
+        CurrentPath().isEmpty() ? QString()
+                                : QFileInfo(CurrentPath()).absolutePath(),
+        kImageFilter);
+    if (paths.isEmpty()) {
+        return;
+    }
+
+    // Собираем список страниц. Отмена в любом диалоге файла — отмена
+    // всей склейки, ничего не пишем
+    QVector<PageSource> sources;
+    sources.reserve(paths.size() * 4);
+
+    for (const QString& p : paths) {
+        const int pages = CountPages(p);
+
+        if (pages <= 1) {
+            // одностраничный файл — без вопросов, страницей целиком
+            sources.push_back({p, 0});
+            continue;
+        }
+
+        // Цикл на случай невалидной спецификации: возвращаемся к вводу
+        while (true) {
+            QMessageBox box(this);
+            box.setWindowTitle("Многостраничный файл");
+            box.setText(QString("Файл «%1» содержит %2 страниц.\n\n"
+                                "«Все страницы» — добавить все\n"
+                                "«Выбранные...» — указать номера или диапазоны\n"
+                                "«Пропустить» — не включать этот файл")
+                            .arg(QFileInfo(p).fileName(), QString::number(pages)));
+            QPushButton* btnAll  = box.addButton("Все страницы", QMessageBox::YesRole);
+            QPushButton* btnSel  = box.addButton("Выбранные...", QMessageBox::ActionRole);
+            QPushButton* btnSkip = box.addButton("Пропустить", QMessageBox::NoRole);
+            QPushButton* btnNone = box.addButton("Отмена", QMessageBox::RejectRole);
+            box.setDefaultButton(btnAll);
+            box.exec();
+
+            if (box.clickedButton() == btnNone) {
+                return; // отмена всей склейки
+            }
+            if (box.clickedButton() == btnAll) {
+                for (int i = 0; i < pages; ++i) {
+                    sources.push_back({p, i});
+                }
+                break;
+            }
+            if (box.clickedButton() == btnSkip) {
+                break;
+            }
+
+            // «Выбранные...»
+            bool ok = false;
+            const QString spec = QInputDialog::getText(
+                this, "Выбор страниц",
+                QString("Файл: %1\nВсего страниц: %2\n\n"
+                        "Номера и диапазоны через запятую, например: 1-3,7")
+                    .arg(QFileInfo(p).fileName(), QString::number(pages)),
+                QLineEdit::Normal, QString(), &ok);
+            if (!ok) {
+                return; // отмена в поле ввода = отмена склейки
+            }
+            const QVector<int> sel = ParsePageSpec(spec, pages);
+            if (sel.isEmpty()) {
+                QMessageBox::warning(this, "Ошибка",
+                                     "Не удалось разобрать список страниц.\n"
+                                     "Примеры: 2 или 1-5 или 2,5,9 или 1-3,7,10-12");
+                continue; // снова диалог выбора действия
+            }
+            for (int i : sel) {
+                sources.push_back({p, i});
+            }
+            break;
+        }
+    }
+
+    if (sources.isEmpty()) {
+        QMessageBox::information(this, "Нечего склеивать",
+                                 "Ни одной страницы не выбрано.");
+        return;
+    }
+
+    // Куда сохранить: предлагаю папку первого выбранного файла и имя _combined
+    const QFileInfo firstInfo(sources.first().path);
+    QString outPath = QFileDialog::getSaveFileName(
+        this, "Куда сохранить результат",
+        firstInfo.absolutePath() + "/" + firstInfo.completeBaseName() + "_combined.tiff",
+        "TIFF (*.tif *.tiff)");
+    if (outPath.isEmpty()) {
+        return;
+    }
+    // Нормализация расширения: пустое — дописать; чужое — заменить на tiff
+    QFileInfo outInfo(outPath);
+    const QString outExt = outInfo.suffix().toLower();
+    if (outExt.isEmpty()) {
+        outPath += ".tiff";
+    } else if (!IsTiff(outExt)) {
+        outPath.chop(outExt.length());
+        outPath += "tiff";
+    }
+    if (QFileInfo::exists(outPath)) {
+        if (QMessageBox::question(this, "Файл существует",
+                                  QString("Перезаписать «%1»?").arg(QFileInfo(outPath).fileName()))
+            != QMessageBox::Yes) {
+            return;
+        }
+    }
+
+    QProgressDialog progress("Склейка...", "Отмена", 0, sources.size(), this);
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setMinimumDuration(400);
+    progress.setObjectName("mergeProgressDialog");
+    if (auto* cancelBtn = progress.findChild<QPushButton*>()) {
+        cancelBtn->setObjectName("mergeCancelButton");
+    }
+
+    int seq = 0; // позиция в общем списке страниц — для шкалы прогресса
+    TiffSaveResult r;
+    WriteTiffPages(sources, outPath,
+                   [&](int step, int count) -> bool {
+                       progress.setLabelText(
+                           QString("Склейка: страница %1 из %2").arg(step + 1).arg(count));
+                       progress.setValue(seq++);
+                       QCoreApplication::processEvents(); // не даём UI зависнуть
+                       return !progress.wasCanceled();
+                   },
+                   &r);
+    progress.setValue(progress.maximum());
+    progress.close();
+
+    if (r.canceled) {
+        QMessageBox::warning(this, "Отменено",
+                             QString("Записано страниц: %1 из %2.\n"
+                                     "Частичный файл «%3» валиден, но в нём не все страницы.\n"
+                                     "Исходные файлы не изменены.")
+                                 .arg(r.saved).arg(sources.size())
+                                 .arg(QFileInfo(outPath).fileName()));
+        return;
+    }
+    if (r.failed == 0) {
+        QMessageBox::information(this, "Готово",
+                                 QString("Собран файл: %1\nСтраниц: %2")
+                                     .arg(outPath).arg(r.saved));
+    } else {
+        QString msg = QString("Собрано страниц: %1. Ошибок: %2.\nФайл: %3")
+                          .arg(r.saved).arg(r.failed).arg(outPath);
+        if (!r.failedNames.isEmpty()) {
+            msg += "\n\nНе удалось записать:\n" + r.failedNames.join("\n");
+        }
+        QMessageBox::warning(this, "Готово с ошибками", msg);
     }
 }

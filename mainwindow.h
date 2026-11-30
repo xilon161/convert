@@ -40,6 +40,7 @@ protected:
 
 private slots:
     void OnDeletePages();
+    void OnMergeTiff();
     void OnSaveAllClicked();
     void OnOpenClicked();
     void OnSaveClicked();
